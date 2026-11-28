@@ -285,7 +285,7 @@ defmodule DelivestNode.Managed do
         "PHX_HOST" => api,
         "PHX_SERVER" => "true",
         "SECRET_KEY_BASE" => random.(64),
-        "ADMIN_PASSWORD" => random.(24),
+        "ADMIN_PASSWORD" => "Aa1!" <> random.(24),
         "ADMIN_LOGIN" => "admin123",
         "CLIENT_ORIGIN" => "https://" <> site,
         "DB_USER" => "delivest",

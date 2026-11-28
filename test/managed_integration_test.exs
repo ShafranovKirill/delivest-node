@@ -130,6 +130,11 @@ defmodule DelivestNode.ManagedIntegrationTest do
     assert Process.get(:routes) |> map_size() == 3
     assert {:ok, %{"admin_password" => password}} = Managed.credentials(instance)
     assert String.contains?(env, "ADMIN_PASSWORD=" <> password)
+    assert String.match?(password, ~r/[A-Z]/)
+    assert String.match?(password, ~r/[a-z]/)
+    assert String.match?(password, ~r/[0-9]/)
+    assert String.match?(password, ~r/[^A-Za-z0-9]/)
+    assert {:ok, %{"admin_password" => ^password}} = Managed.credentials(instance)
     assert :ok = Managed.ack_credentials(instance)
     assert :none = Managed.credentials(instance)
   end
