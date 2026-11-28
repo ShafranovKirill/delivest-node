@@ -1,0 +1,21 @@
+[Unit]
+Description=Delivest Node host routing helper
+After=network-online.target nginx.service
+Wants=network-online.target
+Requires=nginx.service
+
+[Service]
+Type=simple
+User=root
+Group=delivest-node
+RuntimeDirectory=delivest-node
+RuntimeDirectoryMode=0750
+EnvironmentFile=/etc/delivest-node/router-environment
+ExecStart=/usr/bin/python3 /opt/delivest-node/deploy/router.py
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/etc/nginx/conf.d/delivest-node /var/lib/delivest-node-router /var/lib/letsencrypt /var/log/letsencrypt /var/log/nginx /etc/letsencrypt /run/delivest-node
+
+[Install]
+WantedBy=multi-user.target

@@ -13,6 +13,7 @@ defmodule DelivestNode.Registry do
   def list(server \\ __MODULE__), do: GenServer.call(server, :list)
   def get(id, server \\ __MODULE__), do: GenServer.call(server, {:get, id})
   def put(attrs, server \\ __MODULE__), do: GenServer.call(server, {:put, attrs})
+  def remove(id, server \\ __MODULE__), do: GenServer.call(server, {:remove, id})
 
   @impl true
   def init(opts) do
@@ -31,6 +32,7 @@ defmodule DelivestNode.Registry do
 
   def handle_call({:put, attrs}, _from, state) do
     with {:ok, instance} <- normalize(attrs),
+         false <- DelivestNode.Deletion.tombstoned?(instance["instance_id"]),
          :ok <- check_conflicts(instance, state.instances),
          :ok <- validate_files(instance) do
       existing = Map.get(state.instances, instance["instance_id"])
@@ -51,6 +53,16 @@ defmodule DelivestNode.Registry do
           end
       end
     else
+      true -> {:reply, {:error, :deleted_instance}, state}
+      error -> {:reply, error, state}
+    end
+  end
+
+  def handle_call({:remove, id}, _from, state) do
+    instances = Map.delete(state.instances, id)
+
+    case Store.write(state.path, instances) do
+      :ok -> {:reply, :ok, %{state | instances: instances}}
       error -> {:reply, error, state}
     end
   end

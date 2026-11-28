@@ -2,6 +2,7 @@ defmodule DelivestNode.Compose do
   alias DelivestNode.Config
 
   @services ~w(gateway server client postgres s3)
+  @volumes ~w(postgres_prod_data s3_data public_site_state instance_backups)
 
   def status(instance) do
     with {:ok, _config} <- configuration(instance),
@@ -55,6 +56,155 @@ defmodule DelivestNode.Compose do
     else
       {:ok, result} -> {:error, %{"reason" => "start did not finish", "observed" => result}}
       error -> error
+    end
+  end
+
+  def up(instance) do
+    with {:ok, _} <- configuration(instance),
+         {:ok, _} <-
+           run(instance, ["up", "--detach", "--no-build", "--pull", "always" | @services]),
+         {:ok, %{"status" => "running"}} <- status(instance) do
+      {:ok, %{"status" => "running"}}
+    else
+      _ -> {:error, %{"reason" => "Compose project did not become healthy"}}
+    end
+  end
+
+  def rpc(instance, expression) when is_binary(expression) do
+    run(instance, ["exec", "-T", "server", "bin/delivest", "rpc", expression])
+  end
+
+  def config(instance), do: configuration(instance)
+
+  def candidate_config(instance, compose_file, env_file) do
+    configuration(%{instance | "compose_files" => [compose_file], "env_file" => env_file})
+  end
+
+  def stop_app(instance) do
+    with {:ok, _} <- configuration(instance),
+         {:ok, _} <- run(instance, ["stop", "gateway", "server", "client"]) do
+      :ok
+    end
+  end
+
+  def migrate(instance) do
+    with {:ok, _} <- configuration(instance),
+         {:ok, _} <-
+           run(instance, [
+             "run",
+             "--rm",
+             "--no-deps",
+             "-T",
+             "server",
+             "bin/delivest",
+             "eval",
+             "Delivest.Release.migrate()"
+           ]) do
+      :ok
+    end
+  end
+
+  def delete_preflight(instance) do
+    with {:ok, config} <- configuration(instance),
+         {:ok, %{"status" => "stopped"}} <- status(instance),
+         {:ok, volumes} <- owned_volumes(instance, config),
+         :ok <- validate_volume_labels(instance, volumes) do
+      {:ok, volumes}
+    else
+      _ ->
+        {:error, %{"reason" => "project is running or Compose volumes are not exclusively owned"}}
+    end
+  end
+
+  def delete_project(instance) do
+    with {:ok, _} <- configuration(instance),
+         {:ok, %{"status" => "stopped"}} <- status(instance),
+         {:ok, _} <- run(instance, ["down", "--volumes"]) do
+      :ok
+    else
+      _ -> {:error, :compose_delete_failed}
+    end
+  end
+
+  def delete_replay_preflight(instance, expected_volumes) do
+    with {:ok, config} <- configuration(instance),
+         {:ok, %{"status" => "stopped"}} <- status(instance),
+         {:ok, ^expected_volumes} <- owned_volumes(instance, config),
+         {:ok, existing} <- listed_volumes(),
+         :ok <- validate_volume_labels(instance, Enum.filter(expected_volumes, &(&1 in existing))) do
+      :ok
+    else
+      _ -> {:error, :replay_preflight_failed}
+    end
+  end
+
+  def volumes_absent?(instance, volumes) do
+    expected = Enum.map(@volumes, &(instance["project_name"] <> "_" <> &1))
+
+    case listed_volumes() do
+      {:ok, existing} ->
+        Enum.sort(volumes) == Enum.sort(expected) and Enum.all?(volumes, &(&1 not in existing))
+
+      _ ->
+        false
+    end
+  end
+
+  defp listed_volumes do
+    runner = Config.get(:runner, DelivestNode.Shell)
+
+    case runner.cmd("docker", ["volume", "ls", "--format", "{{.Name}}"], []) do
+      {output, 0} -> {:ok, String.split(output, "\n", trim: true)}
+      _ -> {:error, :docker_unavailable}
+    end
+  end
+
+  defp owned_volumes(instance, %{"volumes" => volumes}) when is_map(volumes) do
+    names = Enum.map(@volumes, &(instance["project_name"] <> "_" <> &1))
+
+    if Enum.sort(Map.keys(volumes)) == Enum.sort(@volumes) and
+         Enum.all?(@volumes, fn key ->
+           volumes[key]["name"] == instance["project_name"] <> "_" <> key and
+             not Map.get(volumes[key], "external", false)
+         end) do
+      {:ok, names}
+    else
+      {:error, :invalid_volumes}
+    end
+  end
+
+  defp owned_volumes(_, _), do: {:error, :invalid_volumes}
+
+  defp validate_volume_labels(instance, volumes) do
+    runner = Config.get(:runner, DelivestNode.Shell)
+
+    Enum.map(volumes, fn name ->
+      {String.replace_prefix(name, instance["project_name"] <> "_", ""), name}
+    end)
+    |> Enum.reduce_while(:ok, fn {key, name}, _ ->
+      case runner.cmd("docker", ["volume", "inspect", name], []) do
+        {output, 0} ->
+          case Jason.decode(String.trim(output)) do
+            {:ok, [%{"Labels" => labels}]} when is_map(labels) ->
+              if labels["com.docker.compose.project"] == instance["project_name"] and
+                   labels["com.docker.compose.volume"] == key,
+                 do: {:cont, :ok},
+                 else: {:halt, {:error, :invalid_volume_owner}}
+
+            _ ->
+              {:halt, {:error, :invalid_volume_owner}}
+          end
+
+        _ ->
+          {:halt, {:error, :volume_missing}}
+      end
+    end)
+  end
+
+  def recent_log_line_count(instance) do
+    case run(instance, ["logs", "--tail", "50", "--no-color", "server", "gateway"]) do
+      {:ok, output} -> min(length(String.split(output, "\n", trim: true)), 100)
+      _ -> nil
     end
   end
 

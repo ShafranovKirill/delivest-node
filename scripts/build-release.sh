@@ -14,7 +14,15 @@ archive="dist/delivest-node-${version}-linux-amd64.tar.gz"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp -a _build/prod/rel/delivest_node "$stage/delivest_node"
+for release_dir in "$stage/delivest_node/releases/"[0-9]*; do
+  if [[ -d "$release_dir" && "$(basename "$release_dir")" != "$version" ]]; then
+    rm -rf "$release_dir"
+  fi
+done
 install -D -m 644 deploy/delivest-node.service "$stage/delivest_node/deploy/delivest-node.service"
+install -m 644 deploy/delivest-node-router.service deploy/delivest-node-renew.service deploy/delivest-node-renew.timer "$stage/delivest_node/deploy/"
+install -m 755 deploy/router.py "$stage/delivest_node/deploy/router.py"
+install -m 755 deploy/install-node.sh "$stage/delivest_node/deploy/install-node.sh"
 install -m 755 bin/register-instance bin/replace-credential "$stage/delivest_node/bin/"
 install -m 644 README.md "$stage/delivest_node/README.md"
 tar -C "$stage" -czf "$archive" delivest_node
