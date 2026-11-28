@@ -137,6 +137,10 @@ def main():
                             "exec", "-T", "postgres", "cat", "/var/lib/postgresql/data/sentinel")
             if persisted.stdout != sentinel:
                 raise AssertionError("neighbor volume sentinel changed")
+            target_containers = run("docker", "ps", "-aq", "--filter",
+                                    "label=com.docker.compose.project=" + target["project_name"])
+            if target_containers.stdout.strip():
+                raise AssertionError("target containers survived deletion")
             running = run("docker", "compose", "-p", neighbor["project_name"], "-f",
                           neighbor["compose_files"][0], "--env-file", neighbor["env_file"],
                           "ps", "--format", "json")
