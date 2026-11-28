@@ -3,7 +3,16 @@ defmodule DelivestNode.Channel do
 
   require Logger
 
-  alias DelivestNode.{Compose, Config, Domains, Infrastructure, Journal, Metrics, Registry}
+  alias DelivestNode.{
+    Compose,
+    Config,
+    Domains,
+    Infrastructure,
+    Journal,
+    Managed,
+    Metrics,
+    Registry
+  }
 
   def start_link(identity), do: Slipstream.start_link(__MODULE__, identity, name: __MODULE__)
 
@@ -53,7 +62,20 @@ defmodule DelivestNode.Channel do
 
   @impl Slipstream
   def handle_join(_topic, _reply, socket) do
-    {:ok, socket |> assign(connected: true) |> schedule_heartbeat(0)}
+    socket = socket |> assign(connected: true) |> schedule_heartbeat(0)
+    Enum.each(Registry.list(), &push_credentials(socket, &1))
+    {:ok, socket}
+  end
+
+  @impl Slipstream
+  def handle_message(topic, "bootstrap_credentials_ack", payload, socket)
+      when topic == socket.assigns.topic and socket.assigns.connected do
+    with {:ok, instance} <- Registry.get(payload["instance_id"]),
+         true <- instance["placement_revision"] == payload["placement_revision"] do
+      _ = Managed.ack_credentials(instance)
+    end
+
+    {:ok, socket}
   end
 
   @impl Slipstream
@@ -100,7 +122,23 @@ defmodule DelivestNode.Channel do
         task =
           Task.Supervisor.async_nolink(DelivestNode.TaskSupervisor, fn ->
             case payload["action"] do
-              action when action in ["domain_prepare", "domain_release"] ->
+              "instance_create" ->
+                Managed.create(instance, payload["args"], fn stage ->
+                  send(channel, {:domain_progress, id, stage})
+                end)
+
+              "instance_cleanup" ->
+                Managed.cleanup(instance, fn stage ->
+                  send(channel, {:domain_progress, id, stage})
+                end)
+
+              action
+              when action in [
+                     "domain_prepare",
+                     "domain_release",
+                     "domain_activate",
+                     "domain_rollback"
+                   ] ->
                 Domains.run_action(instance, action, payload["args"], fn stage ->
                   send(channel, {:domain_progress, id, stage})
                 end)
@@ -114,6 +152,10 @@ defmodule DelivestNode.Channel do
 
       {:complete, status, result} ->
         push(socket, socket.assigns.topic, "command_ack", %{"operation_id" => id})
+
+        if payload["action"] == "instance_create" and status == "ok",
+          do: push_credentials_for_result(socket, result)
+
         {:ok, send_result(socket, id, status, result)}
 
       {:unknown, reason} ->
@@ -178,7 +220,12 @@ defmodule DelivestNode.Channel do
     {status, output} = outcome(result, busy.action)
     status = persist_outcome(busy.path, status, output)
     send(self(), :next_command)
-    {:noreply, socket |> send_result(busy.id, status, output) |> assign(busy: nil)}
+    socket = socket |> send_result(busy.id, status, output) |> assign(busy: nil)
+
+    if busy.action == "instance_create" and status == "ok",
+      do: push_credentials_for_result(socket, output)
+
+    {:noreply, socket}
   end
 
   def handle_info(
@@ -248,7 +295,8 @@ defmodule DelivestNode.Channel do
   defp outcome({:ok, result}, _action), do: {"ok", result}
 
   defp outcome({:error, %{"reason" => reason}}, action)
-       when action in ["domain_prepare", "domain_release"] and is_binary(reason) do
+       when action in ["domain_prepare", "domain_release", "domain_activate", "domain_rollback"] and
+              is_binary(reason) do
     if String.contains?(reason, "rollback failed"),
       do: {"unknown", %{"reason" => "route rollback failed; inspect the host"}},
       else: {"error", %{"reason" => reason}}
@@ -277,6 +325,22 @@ defmodule DelivestNode.Channel do
     })
 
     socket
+  end
+
+  defp push_credentials_for_result(socket, %{"instance_id" => id}) do
+    case Registry.get(id) do
+      {:ok, instance} -> push_credentials(socket, instance)
+      _ -> :ok
+    end
+  end
+
+  defp push_credentials_for_result(_, _), do: :ok
+
+  defp push_credentials(socket, instance) do
+    case Managed.credentials(instance) do
+      {:ok, payload} -> push(socket, socket.assigns.topic, "bootstrap_credentials", payload)
+      _ -> :ok
+    end
   end
 
   defp schedule_heartbeat(socket, delay \\ nil) do

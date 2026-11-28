@@ -1,7 +1,7 @@
 defmodule DelivestNode.Journal do
-  alias DelivestNode.{Compose, Config, Domains, Store}
+  alias DelivestNode.{Compose, Config, Domains, Managed, PublicSite, Store}
 
-  @actions ~w(status start stop domain_prepare domain_release)
+  @actions ~w(status start stop domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup)
 
   def claim(command, node_id, registry \\ DelivestNode.Registry) do
     with {:ok, id, instance, action} <- validate(command, node_id, registry) do
@@ -78,8 +78,7 @@ defmodule DelivestNode.Journal do
          true <- String.match?(id, ~r/\A[0-9a-fA-F-]{36}\z/),
          true <- action in @actions,
          true <- valid_args?(action, args),
-         {:ok, instance} <- DelivestNode.Registry.get(instance_id, registry),
-         true <- instance["placement_revision"] == revision,
+         {:ok, instance} <- command_target(action, instance_id, revision, args, registry),
          :ok <- File.mkdir_p(journal_dir()),
          :ok <- File.chmod(journal_dir(), 0o700) do
       {:ok, id, instance, action}
@@ -90,11 +89,35 @@ defmodule DelivestNode.Journal do
 
   defp validate(_, _, _), do: {:error, "invalid command"}
 
+  defp command_target("instance_create", id, revision, args, registry) do
+    with {:ok, instance} <- Managed.target(id, revision, args, registry),
+         true <- Managed.stage(instance) != "cleaned" do
+      {:ok, instance}
+    else
+      _ -> {:error, :cleaned_installation}
+    end
+  end
+
+  defp command_target("instance_cleanup", id, revision, args, registry),
+    do: Managed.cleanup_target(id, revision, args, registry)
+
+  defp command_target(_action, id, revision, _args, registry) do
+    with {:ok, instance} <- DelivestNode.Registry.get(id, registry),
+         true <- instance["placement_revision"] == revision do
+      {:ok, instance}
+    else
+      _ -> {:error, :invalid_target}
+    end
+  end
+
   defp existing(path, fingerprint, instance, args) do
     with {:ok, %{"fingerprint" => ^fingerprint} = entry} <- Store.read(path, nil) do
       case entry do
         %{"state" => "complete", "status" => "unknown", "action" => action} ->
           reconcile(path, action, instance, args)
+
+        %{"state" => "complete", "status" => "error", "action" => "instance_create"} ->
+          reconcile(path, "instance_create", instance, args)
 
         %{"state" => "complete", "status" => status, "result" => result} ->
           {:complete, status, result}
@@ -125,10 +148,44 @@ defmodule DelivestNode.Journal do
 
   defp reconcile(path, "status", instance, _args), do: {:new, path, instance}
 
+  defp reconcile(path, "instance_create", instance, args) do
+    if Managed.stage(instance) == "ready" do
+      result = %{
+        "stage" => "ready",
+        "instance_id" => instance["instance_id"],
+        "release_version" => args["release_version"],
+        "project_name" => instance["project_name"],
+        "gateway_port" => instance["gateway_port"]
+      }
+
+      with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+    else
+      {:new, path, instance}
+    end
+  end
+
+  defp reconcile(path, "instance_cleanup", instance, _args) do
+    if Managed.stage(instance) == "cleaned" do
+      result = %{
+        "cleaned" => true,
+        "volumes_preserved" => true,
+        "instance_id" => instance["instance_id"]
+      }
+
+      with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+    else
+      {:new, path, instance}
+    end
+  end
+
   defp reconcile(path, "domain_prepare", instance, args) do
     case Domains.inspect(instance, args) do
       {:ok, %{"verified" => true} = result} ->
-        with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+        if origin_confirmed?(instance, args["hostname"]) do
+          with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+        else
+          {:new, path, instance}
+        end
 
       {:ok, %{"state" => state}} when state in ["absent", "preparing"] ->
         {:new, path, instance}
@@ -157,7 +214,63 @@ defmodule DelivestNode.Journal do
     end
   end
 
+  defp reconcile(path, "domain_activate", instance, args) do
+    with {:ok, %{"state" => "redirect", "target_hostname" => target}} <-
+           Domains.inspect(instance, %{
+             "hostname" => args["previous_hostname"],
+             "binding_id" => args["previous_binding_id"]
+           }),
+         true <- target == args["hostname"],
+         {:ok, %{"primary_url" => primary}} <- PublicSite.current(instance),
+         true <- primary == "https://" <> target do
+      result = Map.take(args, ~w(hostname binding_id previous_hostname previous_binding_id))
+      result = Map.put(result, "activated", true)
+      with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+    else
+      _ ->
+        if Domains.activation_resumable?(instance, args),
+          do: {:new, path, instance},
+          else:
+            {:unknown, %{"reason" => "domain activation needs route and runtime reconciliation"}}
+    end
+  end
+
+  defp reconcile(path, "domain_rollback", instance, args) do
+    with {:ok, %{"state" => "active"}} <-
+           Domains.inspect(instance, %{
+             "hostname" => args["previous_hostname"],
+             "binding_id" => args["previous_binding_id"]
+           }),
+         {:ok, %{"primary_url" => primary}} <- PublicSite.current(instance),
+         true <- primary == "https://" <> args["previous_hostname"] do
+      result = %{"restored" => true, "previous_binding_id" => args["previous_binding_id"]}
+      with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+    else
+      _ -> {:new, path, instance}
+    end
+  end
+
   defp valid_args?(action, args) when action in ~w(status start stop), do: args == %{}
+
+  defp valid_args?("instance_create", args), do: Managed.valid_args?(args)
+
+  defp valid_args?(
+         "instance_cleanup",
+         %{"confirm_instance_id" => id, "remove_data" => false} = args
+       ),
+       do: map_size(args) == 2 and is_binary(id)
+
+  defp valid_args?(action, args) when action in ~w(domain_activate domain_rollback) do
+    keys = ~w(hostname binding_id purpose previous_hostname previous_binding_id verification_id)
+
+    Enum.sort(Map.keys(args)) == Enum.sort(keys) and
+      args["purpose"] == "site" and
+      args["hostname"] != args["previous_hostname"] and
+      Enum.all?(~w(hostname previous_hostname), fn key -> valid_hostname?(args[key]) end) and
+      Enum.all?(~w(binding_id previous_binding_id verification_id), fn key ->
+        valid_uuid?(args[key])
+      end)
+  end
 
   defp valid_args?(action, args) when action in ~w(domain_prepare domain_release) do
     required = ~w(hostname purpose binding_id)
@@ -184,6 +297,32 @@ defmodule DelivestNode.Journal do
   end
 
   defp valid_args?(_, _), do: false
+
+  defp origin_confirmed?(instance, hostname) do
+    if is_binary(instance["project_dir"]) and
+         File.regular?(Path.join(instance["project_dir"], "reservation.json")) do
+      case PublicSite.current(instance) do
+        {:ok, %{"origins" => origins}} -> ("https://" <> hostname) in origins
+        _ -> false
+      end
+    else
+      true
+    end
+  end
+
+  defp valid_hostname?(value) when is_binary(value),
+    do:
+      String.match?(
+        value,
+        ~r/\A(?=.{1,253}\z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\z/
+      )
+
+  defp valid_hostname?(_), do: false
+
+  defp valid_uuid?(value) when is_binary(value),
+    do: String.match?(value, ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/)
+
+  defp valid_uuid?(_), do: false
 
   defp fingerprint(command) do
     command

@@ -58,6 +58,21 @@ defmodule DelivestNode.Compose do
     end
   end
 
+  def up(instance) do
+    with {:ok, _} <- configuration(instance),
+         {:ok, _} <-
+           run(instance, ["up", "--detach", "--no-build", "--pull", "always" | @services]),
+         {:ok, %{"status" => "running"}} <- status(instance) do
+      {:ok, %{"status" => "running"}}
+    else
+      _ -> {:error, %{"reason" => "Compose project did not become healthy"}}
+    end
+  end
+
+  def rpc(instance, expression) when is_binary(expression) do
+    run(instance, ["exec", "-T", "server", "bin/delivest", "rpc", expression])
+  end
+
   def configuration(instance) do
     with {:ok, output} <- run(instance, ["config", "--format", "json"]),
          {:ok, %{"services" => services} = config} <- Jason.decode(json_body(output)),

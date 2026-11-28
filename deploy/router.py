@@ -34,7 +34,7 @@ def run(*args):
 
 
 def validate(req):
-    if not isinstance(req, dict) or req.get("action") not in ("prepare", "release", "inspect"):
+    if not isinstance(req, dict) or req.get("action") not in ("prepare", "release", "inspect", "redirect", "restore"):
         raise ValueError("invalid action")
     hostname = req.get("hostname")
     binding = req.get("binding_id")
@@ -46,6 +46,10 @@ def validate(req):
         raise ValueError("invalid instance")
     if type(req.get("placement_revision")) is not int or req["placement_revision"] < 1:
         raise ValueError("invalid placement revision")
+    if req["action"] == "redirect":
+        target = req.get("target_hostname")
+        if not isinstance(target, str) or not HOST_RE.fullmatch(target) or target == hostname:
+            raise ValueError("invalid redirect target")
     return hostname, binding
 
 
@@ -91,6 +95,16 @@ def nginx_config(hostname, binding, port, tls):
             f"location / {{ {proxy} proxy_hide_header X-Delivest-Binding-Id; "
             f"add_header X-Delivest-Binding-Id \"{binding}\" always; "
             f"proxy_pass http://127.0.0.1:{port}; }} }}\n")
+
+
+def redirect_config(hostname, target):
+    cert = CERTS / hostname
+    return (f"server {{ listen 80; server_name {hostname}; "
+            "location /.well-known/acme-challenge/ { root " + str(WEBROOT) + "; } "
+            "location / { return 308 https://$host$request_uri; } }\n"
+            f"server {{ listen 443 ssl http2; server_name {hostname}; "
+            f"ssl_certificate {cert}/fullchain.pem; ssl_certificate_key {cert}/privkey.pem; "
+            f"location / {{ return 308 https://{target}$request_uri; }} }}\n")
 
 
 def duplicates(hostname, own_path):
@@ -170,6 +184,25 @@ def probe(hostname, binding):
         raise RuntimeError("HTTPS route check failed")
 
 
+def probe_redirect(hostname, target):
+    context = ssl.create_default_context()
+    with socket.create_connection((hostname, 443), timeout=8) as raw:
+        with context.wrap_socket(raw, server_hostname=hostname) as secure:
+            secure.sendall((f"GET /__delivest_redirect_probe?check=1 HTTP/1.1\r\n"
+                            f"Host: {hostname}\r\nConnection: close\r\n\r\n").encode())
+            response = b""
+            while b"\r\n\r\n" not in response and len(response) < 8192:
+                chunk = secure.recv(1024)
+                if not chunk:
+                    break
+                response += chunk
+    header = response.split(b"\r\n\r\n", 1)[0].lower()
+    expected = f"location: https://{target}/__delivest_redirect_probe?check=1".encode()
+    if (b" 308 " not in header.split(b"\r\n", 1)[0] or
+            expected not in header.split(b"\r\n")):
+        raise RuntimeError("HTTPS redirect check failed")
+
+
 def handle(req):
     if req == {"action": "health"}:
         return {"ready": True}
@@ -198,7 +231,36 @@ def handle(req):
                 expiry = certificate(hostname)
                 probe(hostname, binding)
                 return {"hostname": hostname, "binding_id": binding, "certificate_expires_at": expiry, "verified": True, "state": "active"}
+            if current and current.get("state") == "redirect":
+                return {"hostname": hostname, "binding_id": binding, "verified": True,
+                        "state": "redirect", "target_hostname": current["target_hostname"]}
             return {"verified": False, "state": "preparing" if current else "absent"}
+        if req["action"] in ("redirect", "restore"):
+            if not current or current.get("state") not in ("active", "redirect"):
+                raise RuntimeError("site route is not active")
+            certificate(hostname)
+            if req["action"] == "redirect":
+                target = req["target_hostname"]
+                target_state = read_state(paths(target)[1])
+                if not target_state or target_state.get("instance_id") != req["instance_id"] or target_state.get("state") != "active":
+                    raise RuntimeError("redirect target is not active on this installation")
+                if current.get("state") == "redirect" and current.get("target_hostname") == target:
+                    return {"redirect": True, "hostname": hostname, "target_hostname": target}
+                apply(site, redirect_config(hostname, target))
+                try:
+                    probe_redirect(hostname, target)
+                except Exception:
+                    apply(site, nginx_config(hostname, binding, port, True))
+                    raise
+                updated = dict(current, state="redirect", target_hostname=target)
+                write_atomic(state_file, json.dumps(updated))
+                return {"redirect": True, "hostname": hostname, "target_hostname": target}
+            apply(site, nginx_config(hostname, binding, port, True))
+            probe(hostname, binding)
+            updated = dict(current, state="active")
+            updated.pop("target_hostname", None)
+            write_atomic(state_file, json.dumps(updated))
+            return {"restored": True, "hostname": hostname}
         if req["action"] == "release":
             if current:
                 apply(site, None)
@@ -290,7 +352,7 @@ def renew():
                 if state_file.name == "renewal-status.json":
                     continue
                 record = read_state(state_file)
-                if record and record.get("state") == "active":
+                if record and record.get("state") in ("active", "redirect"):
                     for site in SITES.glob(f"{state_file.stem}.conf"):
                         host_match = re.search(r"server_name\s+([^;]+);", site.read_text())
                         if host_match:
@@ -302,7 +364,11 @@ def renew():
             run("nginx", "-t")
             run("systemctl", "reload", "nginx")
             for hostname, binding in hosts:
-                probe(hostname, binding)
+                record = read_state(paths(hostname)[1])
+                if record["state"] == "redirect":
+                    probe_redirect(hostname, record["target_hostname"])
+                else:
+                    probe(hostname, binding)
             result["ok"] = True
         except Exception as exc:
             result["error"] = str(exc)

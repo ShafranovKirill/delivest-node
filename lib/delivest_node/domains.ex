@@ -1,7 +1,9 @@
 defmodule DelivestNode.Domains do
   @moduledoc "Domain commands for one registered installation."
 
-  alias DelivestNode.Config
+  import Kernel, except: [inspect: 2]
+
+  alias DelivestNode.{Config, PublicSite, Store}
 
   def run_action(instance, action, args, progress \\ fn _ -> :ok end)
 
@@ -15,7 +17,11 @@ defmodule DelivestNode.Domains do
         case router("prepare", instance, args) do
           {:ok, %{"verified" => true} = result} ->
             progress.("checking_https")
-            {:ok, result}
+
+            case ensure_origin(instance, args["hostname"]) do
+              :ok -> {:ok, result}
+              error -> error
+            end
 
           {:error, reason} ->
             {:error, reason}
@@ -32,6 +38,152 @@ defmodule DelivestNode.Domains do
   def run_action(instance, "domain_release", args, progress) do
     progress.("releasing_domain")
     router("release", instance, args)
+  end
+
+  def run_action(instance, "domain_activate", args, progress) do
+    previous = args["previous_hostname"]
+    hostname = args["hostname"]
+
+    with {:ok, %{"state" => "active", "verified" => true}} <-
+           inspect(instance, %{"hostname" => hostname, "binding_id" => args["binding_id"]}),
+         {:ok, %{"state" => old_state}} <-
+           inspect(instance, %{
+             "hostname" => previous,
+             "binding_id" => args["previous_binding_id"]
+           }),
+         true <- old_state in ~w(active redirect),
+         {:ok, before} <- PublicSite.current(instance),
+         true <- before["primary_url"] in ["https://" <> previous, "https://" <> hostname],
+         true <- ("https://" <> hostname) in before["origins"],
+         {:ok, snapshot} <- switch_snapshot(instance, args, before) do
+      activate_prepared(instance, args, snapshot, progress)
+    else
+      error -> normalize_activation_error(error)
+    end
+  end
+
+  def run_action(instance, "domain_rollback", args, progress) do
+    with {:ok, snapshot} <- existing_snapshot(instance, args),
+         :ok <- announce(progress, "restoring_previous_site"),
+         :ok <- restore_switch(instance, args, snapshot),
+         :ok <- verify_activated(instance, args["previous_hostname"]) do
+      {:ok, %{"restored" => true, "previous_binding_id" => args["previous_binding_id"]}}
+    else
+      error -> normalize_activation_error(error)
+    end
+  end
+
+  def activation_resumable?(instance, args) do
+    with {:ok, _} <- existing_snapshot(instance, args),
+         {:ok, %{"state" => "active"}} <-
+           inspect(instance, %{"hostname" => args["hostname"], "binding_id" => args["binding_id"]}),
+         {:ok, %{"state" => old_state}} <-
+           inspect(instance, %{
+             "hostname" => args["previous_hostname"],
+             "binding_id" => args["previous_binding_id"]
+           }),
+         true <- old_state in ~w(active redirect),
+         {:ok, %{"primary_url" => primary}} <- PublicSite.current(instance),
+         true <-
+           primary in ["https://" <> args["previous_hostname"], "https://" <> args["hostname"]] do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp activate_prepared(instance, args, snapshot, progress) do
+    hostname = args["hostname"]
+
+    result =
+      with :ok <- announce(progress, "switching_primary"),
+           {:ok, current} <- PublicSite.current(instance),
+           {:ok, _} <- apply_primary_if_needed(instance, current, hostname),
+           :ok <- verify_activated(instance, hostname),
+           :ok <- announce(progress, "redirecting_previous_site"),
+           {:ok, %{"redirect" => true}} <-
+             router("redirect", instance, %{
+               "hostname" => args["previous_hostname"],
+               "binding_id" => args["previous_binding_id"],
+               "target_hostname" => hostname
+             }) do
+        {:ok,
+         %{
+           "activated" => true,
+           "hostname" => hostname,
+           "binding_id" => args["binding_id"],
+           "previous_hostname" => args["previous_hostname"],
+           "previous_binding_id" => args["previous_binding_id"]
+         }}
+      end
+
+    case result do
+      {:ok, _} ->
+        result
+
+      error ->
+        case restore_switch(instance, args, snapshot) do
+          :ok -> normalize_activation_error(error)
+          _ -> {:error, %{"reason" => "domain activation failed; rollback failed"}}
+        end
+    end
+  end
+
+  defp switch_snapshot(instance, args, current) do
+    path = switch_path(args["verification_id"])
+
+    case Store.read(path, nil) do
+      {:ok, nil} ->
+        if current["primary_url"] == "https://" <> args["previous_hostname"] do
+          snapshot = %{
+            "instance_id" => instance["instance_id"],
+            "placement_revision" => instance["placement_revision"],
+            "args" => args,
+            "public_site" => current
+          }
+
+          case Store.write(path, snapshot) do
+            :ok -> {:ok, snapshot}
+            error -> error
+          end
+        else
+          {:error, %{"reason" => "primary URL changed before switch snapshot"}}
+        end
+
+      {:ok, _} ->
+        existing_snapshot(instance, args)
+
+      error ->
+        error
+    end
+  end
+
+  defp existing_snapshot(instance, args) do
+    case Store.read(switch_path(args["verification_id"]), nil) do
+      {:ok, %{"instance_id" => id, "placement_revision" => revision, "args" => saved} = snapshot} ->
+        if id == instance["instance_id"] and revision == instance["placement_revision"] and
+             saved == args,
+           do: {:ok, snapshot},
+           else: {:error, %{"reason" => "domain switch snapshot missing or differs"}}
+
+      _ ->
+        {:error, %{"reason" => "domain switch snapshot missing or differs"}}
+    end
+  end
+
+  defp switch_path(id), do: Path.join([Config.state_dir(), "domain-switches", id <> ".json"])
+
+  defp restore_switch(instance, args, snapshot) do
+    with {:ok, %{"restored" => true}} <-
+           router("restore", instance, %{
+             "hostname" => args["previous_hostname"],
+             "binding_id" => args["previous_binding_id"]
+           }),
+         {:ok, _} <- PublicSite.apply(instance, snapshot["public_site"]) do
+      :ok
+    else
+      _ -> {:error, %{"reason" => "domain switch rollback failed"}}
+    end
   end
 
   def inspect(instance, args), do: router("inspect", instance, args)
@@ -119,14 +271,55 @@ defmodule DelivestNode.Domains do
   defp router(action, instance, args) do
     adapter = Config.get(:router_adapter, __MODULE__)
 
-    adapter.request(%{
+    request = %{
       "action" => action,
       "hostname" => args["hostname"],
       "binding_id" => args["binding_id"],
       "instance_id" => instance["instance_id"],
       "placement_revision" => instance["placement_revision"]
-    })
+    }
+
+    adapter.request(
+      if(args["target_hostname"],
+        do: Map.put(request, "target_hostname", args["target_hostname"]),
+        else: request
+      )
+    )
   end
+
+  defp announce(progress, stage) do
+    progress.(stage)
+    :ok
+  end
+
+  defp ensure_origin(instance, hostname) do
+    if is_binary(instance["project_dir"]) and
+         File.regular?(Path.join(instance["project_dir"], "reservation.json")) do
+      with {:ok, config} <- PublicSite.current(instance),
+           origins <- Enum.uniq(config["origins"] ++ ["https://" <> hostname]),
+           {:ok, _} <- PublicSite.apply(instance, %{config | "origins" => origins}) do
+        :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  defp verify_activated(_instance, hostname) do
+    adapter = Config.get(:readiness_adapter, DelivestNode.Managed)
+    if adapter.check(hostname, "site") == :ok, do: :ok, else: {:error, :new_site_unavailable}
+  end
+
+  defp apply_primary_if_needed(instance, config, hostname) do
+    if config["primary_url"] == "https://" <> hostname do
+      {:ok, config}
+    else
+      PublicSite.apply(instance, %{config | "primary_url" => "https://" <> hostname})
+    end
+  end
+
+  defp normalize_activation_error({:error, %{} = reason}), do: {:error, reason}
+  defp normalize_activation_error(_), do: {:error, %{"reason" => "domain activation failed"}}
 
   def request(payload) do
     path = Config.get(:router_socket, "/run/delivest-node/router.sock")
