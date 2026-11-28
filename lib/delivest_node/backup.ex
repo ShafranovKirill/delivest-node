@@ -18,6 +18,133 @@ defmodule DelivestNode.Backup do
 
   def valid_upload_url?(_, _), do: false
 
+  def run_database(
+        instance,
+        %{"backup_id" => id, "upload_url" => url, "token" => token},
+        operation_id,
+        progress
+      ) do
+    destination = Path.join(backup_dir(id), "database.dump")
+
+    with true <- Regex.match?(@uuid, id) and valid_upload_url?(url, id),
+         true <- safe_curl_value?(destination),
+         :ok <- File.mkdir_p(backup_dir(id)),
+         :ok <- File.chmod(backup_dir(id), 0o700) do
+      case staged_database(instance, id, operation_id) do
+        {:ok, metadata} ->
+          upload_database(instance, id, url, token, operation_id, metadata, progress)
+
+        :missing ->
+          with {:ok, _} <- Compose.config(instance),
+               {:ok, %{"status" => "running"}} <- Compose.status(instance),
+               :ok <- database_checkpoint(id, instance, operation_id, "capturing"),
+               {:ok, metadata} <- capture_database(instance, destination),
+               :ok <- database_checkpoint(id, instance, operation_id, "captured", metadata) do
+            upload_database(instance, id, url, token, operation_id, metadata, progress)
+          else
+            _ -> {:error, %{"reason" => "online database capture failed"}}
+          end
+
+        {:error, _} ->
+          {:error, %{"reason" => "staged database dump is invalid; inspect before retry"}}
+      end
+    else
+      _ -> {:error, %{"reason" => "database backup prerequisites failed"}}
+    end
+  end
+
+  defp staged_database(instance, id, operation_id) do
+    expected_id = instance["instance_id"]
+    expected_name = instance["project_name"]
+    expected_revision = instance["placement_revision"]
+
+    case Store.read(checkpoint_path(id), nil) do
+      {:ok, nil} ->
+        :missing
+
+      {:ok,
+       %{
+         "kind" => "database",
+         "stage" => "capturing",
+         "operation_id" => ^operation_id,
+         "instance_id" => ^expected_id,
+         "project_name" => ^expected_name,
+         "placement_revision" => ^expected_revision
+       }} ->
+        :missing
+
+      {:ok,
+       %{
+         "kind" => "database",
+         "stage" => "captured",
+         "operation_id" => ^operation_id,
+         "instance_id" => ^expected_id,
+         "project_name" => ^expected_name,
+         "placement_revision" => ^expected_revision,
+         "metadata" => %{"sha256" => digest, "size" => size} = metadata
+       }} ->
+        path = Path.join(backup_dir(id), "database.dump")
+
+        with {:ok, %{size: ^size}} <- File.stat(path),
+             {:ok, ^digest} <- file_digest(path) do
+          {:ok, metadata}
+        else
+          _ -> {:error, :dump_changed}
+        end
+
+      _ ->
+        {:error, :checkpoint_mismatch}
+    end
+  end
+
+  defp capture_database(instance, destination) do
+    File.rm(destination)
+    script = Application.app_dir(:delivest_node, "priv/backup-database.py")
+    runner = Config.get(:runner, DelivestNode.Shell)
+    captured_at = DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+
+    case runner.cmd("python3", [script, destination],
+           env: [{"DELIVEST_BACKUP_INSTANCE", Jason.encode!(instance)}],
+           timeout_seconds: 3_600
+         ) do
+      {output, 0} ->
+        with {:ok, %{"sha256" => _, "size" => _} = metadata} <- Jason.decode(String.trim(output)) do
+          {:ok,
+           Map.merge(metadata, %{
+             "captured_at" => captured_at,
+             "release_version" => installed_version(instance)
+           })}
+        end
+
+      _ ->
+        {:error, :dump_failed}
+    end
+  end
+
+  defp upload_database(instance, id, url, token, operation_id, metadata, progress) do
+    progress.("uploading_database")
+
+    with :ok <- upload(id, url, token, "database.dump"),
+         :ok <- database_checkpoint(id, instance, operation_id, "uploaded", metadata) do
+      File.rm(Path.join(backup_dir(id), "database.dump"))
+      {:ok, Map.merge(metadata, %{"backup_id" => id, "status" => "uploaded"})}
+    else
+      _ -> {:error, %{"reason" => "database upload failed; local dump retained"}}
+    end
+  end
+
+  defp database_checkpoint(id, instance, operation_id, stage, metadata \\ %{}) do
+    Store.write(checkpoint_path(id), %{
+      "kind" => "database",
+      "instance_id" => instance["instance_id"],
+      "project_name" => instance["project_name"],
+      "placement_revision" => instance["placement_revision"],
+      "operation_id" => operation_id,
+      "stage" => stage,
+      "metadata" => metadata
+    })
+  end
+
   def run(
         instance,
         %{"backup_id" => id, "upload_url" => url, "token" => token},
@@ -233,8 +360,8 @@ defmodule DelivestNode.Backup do
     end
   end
 
-  defp upload(id, url, token) do
-    archive = Path.join(backup_dir(id), "snapshot.tar.gz")
+  defp upload(id, url, token, filename \\ "snapshot.tar.gz") do
+    archive = Path.join(backup_dir(id), filename)
     runner = Config.get(:runner, DelivestNode.Shell)
     # The bearer value is confined to a private temporary config, never argv or a journal.
     config =

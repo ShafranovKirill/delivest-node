@@ -1,7 +1,7 @@
 defmodule DelivestNode.Journal do
   alias DelivestNode.{Backup, Compose, Config, Deletion, Domains, Managed, PublicSite, Store}
 
-  @actions ~w(status start stop diagnostics backup domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup instance_delete)
+  @actions ~w(status start stop diagnostics backup backup_database domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup instance_delete)
 
   def claim(command, node_id, registry \\ DelivestNode.Registry) do
     with {:ok, id, instance, action} <- validate(command, node_id, registry) do
@@ -155,7 +155,7 @@ defmodule DelivestNode.Journal do
 
   defp reconcile(path, "diagnostics", instance, _args), do: {:new, path, instance}
 
-  defp reconcile(path, "backup", instance, args) do
+  defp reconcile(path, action, instance, args) when action in ~w(backup backup_database) do
     case Backup.reconcile(instance, args) do
       :resume ->
         {:new, path, instance}
@@ -285,7 +285,7 @@ defmodule DelivestNode.Journal do
 
   defp valid_args?(action, args) when action in ~w(status start stop diagnostics), do: args == %{}
 
-  defp valid_args?("backup", args) do
+  defp valid_args?(action, args) when action in ~w(backup backup_database) do
     Enum.sort(Map.keys(args)) == ~w(backup_id token upload_url) and
       valid_uuid?(args["backup_id"]) and is_binary(args["token"]) and
       byte_size(args["token"]) in 16..2048 and
@@ -370,7 +370,7 @@ defmodule DelivestNode.Journal do
 
   defp fingerprint(command) do
     command =
-      if command["action"] == "backup" do
+      if command["action"] in ~w(backup backup_database) do
         update_in(command, ["args"], &Map.take(&1, ["backup_id"]))
       else
         command

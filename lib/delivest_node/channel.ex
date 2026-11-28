@@ -139,6 +139,11 @@ defmodule DelivestNode.Channel do
                   send(channel, {:domain_progress, id, stage})
                 end)
 
+              "backup_database" ->
+                Backup.run_database(instance, payload["args"], id, fn stage ->
+                  send(channel, {:domain_progress, id, stage})
+                end)
+
               "instance_delete" ->
                 Deletion.run(instance, id, fn stage ->
                   send(channel, {:domain_progress, id, stage})
