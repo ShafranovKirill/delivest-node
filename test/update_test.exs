@@ -1,0 +1,191 @@
+defmodule DelivestNode.UpdateTest do
+  use ExUnit.Case, async: false
+
+  alias DelivestNode.{Store, Update}
+
+  defmodule Runner do
+    def cmd("python3", _args, _options), do: {"{}", 0}
+    def cmd("docker", ["pull", _image], _options), do: {"", 0}
+
+    def cmd("docker", args, _options) do
+      cond do
+        "config" in args ->
+          services =
+            Map.new(~w(gateway server client postgres s3), fn name ->
+              service =
+                if name == "gateway" do
+                  %{"ports" => [%{"published" => 18_080, "host_ip" => "127.0.0.1"}]}
+                else
+                  %{}
+                end
+
+              image =
+                "ghcr.io/shafranovkirill/delivest-#{name}@sha256:" <> String.duplicate("b", 64)
+
+              {name, Map.put(service, "image", image)}
+            end)
+
+          {Jason.encode!(%{"services" => services}), 0}
+
+        "ps" in args ->
+          states =
+            Enum.map(
+              ~w(gateway server client postgres s3),
+              &%{"Service" => &1, "State" => "running"}
+            )
+
+          {Jason.encode!(states), 0}
+
+        "up" in args ->
+          {"", 0}
+
+        "exec" in args ->
+          if Process.get(:migration_failure), do: {"failed", 1}, else: {"ok", 0}
+      end
+    end
+  end
+
+  defmodule Readiness do
+    def check(_hostname, _purpose), do: :ok
+  end
+
+  setup do
+    dir = Path.join(System.tmp_dir!(), "node-update-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(Path.join(dir, "release"))
+    File.mkdir_p!(Path.join(dir, "deploy/nginx"))
+    source = manifest("1.2.2", "a")
+    target = manifest("1.2.3", "b")
+    File.write!(Path.join(dir, "release/release-manifest.json"), Jason.encode!(source))
+    File.write!(Path.join(dir, "release/.package-sha256"), String.duplicate("c", 64))
+    File.write!(Path.join(dir, "docker-compose.yml"), "old compose")
+    File.write!(Path.join(dir, "deploy/nginx/gateway.conf.template"), "old gateway")
+
+    File.write!(
+      Path.join(dir, ".env"),
+      "DELIVEST_SERVER_IMAGE=old\nDELIVEST_CLIENT_IMAGE=old\nOTHER_SECRET=keep\n"
+    )
+
+    reservation = %{
+      "release_version" => "1.2.2",
+      "release_sha256" => String.duplicate("c", 64),
+      "site_hostname" => "cafe.example.org",
+      "api_hostname" => "api.example.org",
+      "admin_hostname" => "api.example.org"
+    }
+
+    :ok = Store.write(Path.join(dir, "reservation.json"), reservation)
+    id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    package = Path.join([dir, "releases", id])
+    File.mkdir_p!(Path.join(package, "deploy/nginx"))
+    File.write!(Path.join(package, "release-manifest.json"), Jason.encode!(target))
+    File.write!(Path.join(package, ".package-sha256"), String.duplicate("d", 64))
+    File.write!(Path.join(package, "docker-compose.yml"), "new compose")
+    File.write!(Path.join(package, "deploy/nginx/gateway.conf.template"), "new gateway")
+
+    policy = %{
+      "base_version" => "1.2.2",
+      "base_server_sha" => source["gitlinks"]["server"],
+      "candidate_server_sha" => target["gitlinks"]["server"],
+      "compatibility" => "compatible"
+    }
+
+    :ok = Store.write(Path.join(package, "managed-upgrade.json"), policy)
+
+    prior =
+      Map.new([:runner, :readiness_adapter], fn key ->
+        {key, Application.get_env(:delivest_node, key)}
+      end)
+
+    Application.put_env(:delivest_node, :runner, Runner)
+    Application.put_env(:delivest_node, :readiness_adapter, Readiness)
+
+    on_exit(fn ->
+      Enum.each(prior, fn {key, value} ->
+        if is_nil(value),
+          do: Application.delete_env(:delivest_node, key),
+          else: Application.put_env(:delivest_node, key, value)
+      end)
+
+      File.rm_rf!(dir)
+    end)
+
+    instance = %{
+      "instance_id" => "11111111-1111-4111-8111-111111111111",
+      "project_name" => "delivest-test",
+      "project_dir" => dir,
+      "compose_files" => [Path.join(dir, "docker-compose.yml")],
+      "env_file" => Path.join(dir, ".env"),
+      "gateway_port" => 18_080,
+      "placement_revision" => 1
+    }
+
+    args = %{
+      "release_url" =>
+        "https://github.com/ShafranovKirill/delivest/releases/download/v1.2.3/delivest-deploy-1.2.3.tar.gz",
+      "release_sha256" => String.duplicate("d", 64),
+      "release_version" => "1.2.3"
+    }
+
+    %{dir: dir, id: id, instance: instance, args: args, policy: policy, package: package}
+  end
+
+  test "updates the pinned release and retains the project identity and secrets", context do
+    assert Update.valid_args?(context.args)
+
+    assert {:ok, %{"release_version" => "1.2.3"}} =
+             Update.run(context.instance, context.args, context.id)
+
+    assert File.read!(Path.join(context.dir, "docker-compose.yml")) == "new compose"
+    assert File.read!(Path.join(context.dir, ".env")) =~ "OTHER_SECRET=keep"
+
+    assert File.read!(Path.join(context.dir, "release/.package-sha256")) ==
+             String.duplicate("d", 64)
+
+    assert {:ok, %{"release_version" => "1.2.3"}} =
+             Store.read(Path.join(context.dir, "reservation.json"), nil)
+
+    assert {:ok, %{"stage" => "ready"}} =
+             Store.read(Path.join(context.dir, "updates/#{context.id}.json"), nil)
+
+    assert {:ok, %{"release_version" => "1.2.3"}} =
+             Update.run(context.instance, context.args, context.id)
+  end
+
+  test "incompatible migration policy fails before changing Compose or environment", context do
+    :ok =
+      Store.write(Path.join(context.package, "managed-upgrade.json"), %{
+        context.policy
+        | "compatibility" => "incompatible"
+      })
+
+    assert {:error, %{"stage" => "preflight"}} =
+             Update.run(context.instance, context.args, context.id)
+
+    assert File.read!(Path.join(context.dir, "docker-compose.yml")) == "old compose"
+    assert File.read!(Path.join(context.dir, ".env")) =~ "DELIVEST_SERVER_IMAGE=old"
+  end
+
+  test "interrupted migration stays unknown on repeat", context do
+    Process.put(:migration_failure, true)
+
+    assert {:error, %{"stage" => "migrating"}} =
+             Update.run(context.instance, context.args, context.id)
+
+    assert {:error, %{"stage" => "migrating"}} =
+             Update.run(context.instance, context.args, context.id)
+
+    assert {:ok, %{"release_version" => "1.2.2"}} =
+             Store.read(Path.join(context.dir, "reservation.json"), nil)
+  end
+
+  defp manifest(version, sha) do
+    %{
+      "version" => version,
+      "gitlinks" => %{"server" => String.duplicate(sha, 40)},
+      "images" => %{
+        "server" => "sha256:" <> String.duplicate(sha, 64),
+        "client" => "sha256:" <> String.duplicate(sha, 64)
+      }
+    }
+  end
+end

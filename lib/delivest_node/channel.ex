@@ -13,7 +13,8 @@ defmodule DelivestNode.Channel do
     Journal,
     Managed,
     Metrics,
-    Registry
+    Registry,
+    Update
   }
 
   def start_link(identity), do: Slipstream.start_link(__MODULE__, identity, name: __MODULE__)
@@ -146,6 +147,11 @@ defmodule DelivestNode.Channel do
 
               "instance_delete" ->
                 Deletion.run(instance, id, fn stage ->
+                  send(channel, {:domain_progress, id, stage})
+                end)
+
+              "instance_update" ->
+                Update.run(instance, payload["args"], id, fn stage ->
                   send(channel, {:domain_progress, id, stage})
                 end)
 
@@ -296,7 +302,8 @@ defmodule DelivestNode.Channel do
         %{
           "instance_id" => instance["instance_id"],
           "placement_revision" => instance["placement_revision"],
-          "status" => observed
+          "status" => observed,
+          "release_version" => installed_version(instance)
         }
       end)
 
@@ -326,6 +333,8 @@ defmodule DelivestNode.Channel do
     do:
       {"unknown",
        %{"reason" => "Docker action may have changed the project; awaiting reconciliation"}}
+
+  defp outcome({:error, result}, "instance_update"), do: {"unknown", result}
 
   defp outcome({:error, result}, _action), do: {"error", result}
   defp outcome(_, _action), do: {"unknown", %{"reason" => "command result unavailable"}}
@@ -371,5 +380,14 @@ defmodule DelivestNode.Channel do
     token = make_ref()
     timer = Process.send_after(self(), {:heartbeat, token}, delay)
     assign(socket, heartbeat_timer: {timer, token})
+  end
+
+  defp installed_version(instance) do
+    path = Path.join(instance["project_dir"], "release/release-manifest.json")
+
+    case DelivestNode.Store.read(path, nil) do
+      {:ok, %{"version" => version}} when is_binary(version) -> version
+      _ -> nil
+    end
   end
 end

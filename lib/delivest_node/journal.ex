@@ -1,7 +1,17 @@
 defmodule DelivestNode.Journal do
-  alias DelivestNode.{Backup, Compose, Config, Deletion, Domains, Managed, PublicSite, Store}
+  alias DelivestNode.{
+    Backup,
+    Compose,
+    Config,
+    Deletion,
+    Domains,
+    Managed,
+    PublicSite,
+    Store,
+    Update
+  }
 
-  @actions ~w(status start stop diagnostics backup backup_database domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup instance_delete)
+  @actions ~w(status start stop diagnostics backup backup_database domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup instance_delete instance_update)
 
   def claim(command, node_id, registry \\ DelivestNode.Registry) do
     with {:ok, id, instance, action} <- validate(command, node_id, registry) do
@@ -211,6 +221,19 @@ defmodule DelivestNode.Journal do
     end
   end
 
+  defp reconcile(path, "instance_update", instance, args) do
+    case Update.reconcile(instance, args, path) do
+      {:complete, result} ->
+        with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+
+      :resume ->
+        {:new, path, instance}
+
+      {:unknown, reason} ->
+        {:unknown, reason}
+    end
+  end
+
   defp reconcile(path, "domain_prepare", instance, args) do
     case Domains.inspect(instance, args) do
       {:ok, %{"verified" => true} = result} ->
@@ -297,6 +320,7 @@ defmodule DelivestNode.Journal do
     do: map_size(args) == 1 and valid_uuid?(id)
 
   defp valid_args?("instance_create", args), do: Managed.valid_args?(args)
+  defp valid_args?("instance_update", args), do: Update.valid_args?(args)
 
   defp valid_args?(
          "instance_cleanup",

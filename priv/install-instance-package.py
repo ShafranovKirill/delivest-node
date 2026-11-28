@@ -17,6 +17,7 @@ import urllib.request
 
 
 FILES = {"docker-compose.yml", "deploy/nginx/gateway.conf.template", "release-manifest.json"}
+UPGRADE_FILE = "managed-upgrade.json"
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -33,7 +34,8 @@ def verified_contents(archive, version, digest):
         file.seek(0)
         with tarfile.open(fileobj=file, mode="r:gz") as package:
             members = package.getmembers()
-            if {member.name for member in members} != FILES or len(members) != len(FILES):
+            names = {member.name for member in members}
+            if names not in (FILES, FILES | {UPGRADE_FILE}) or len(members) != len(names):
                 raise ValueError("unexpected release package contents")
             if any(not member.isfile() or member.size > MAX_PACKAGE for member in members):
                 raise ValueError("unsafe release package member")
@@ -47,6 +49,14 @@ def verified_contents(archive, version, digest):
         entries = manifest[field]
         if not isinstance(entries, dict) or set(entries) != {"server", "client"} or not all(isinstance(value, str) and regex.fullmatch(value) for value in entries.values()):
             raise ValueError("invalid release component digest")
+    if UPGRADE_FILE in contents:
+        upgrade = json.loads(contents[UPGRADE_FILE])
+        if (not isinstance(upgrade, dict) or set(upgrade) != {"base_server_sha", "candidate_server_sha", "compatibility", "base_version"}
+                or not all(isinstance(upgrade[key], str) and SHA.fullmatch(upgrade[key]) for key in ("base_server_sha", "candidate_server_sha"))
+                or not isinstance(upgrade["base_version"], str) or not VERSION.fullmatch(upgrade["base_version"])
+                or upgrade["compatibility"] not in ("compatible", "incompatible")
+                or upgrade["candidate_server_sha"] != manifest["gitlinks"]["server"]):
+            raise ValueError("invalid managed upgrade policy")
     compose = contents["docker-compose.yml"].decode("utf-8")
     for component in ("server", "client"):
         reference = f"ghcr.io/shafranovkirill/delivest-{component}@{manifest['images'][component]}"
@@ -71,7 +81,7 @@ def install(url, version, digest, destination):
                 all((destination / name).is_file() and
                     hashlib.sha256((destination / name).read_bytes()).hexdigest() == expected
                     for name, expected in json.loads(files_path.read_text()).items()) and
-                set(json.loads(files_path.read_text())) == FILES and
+                set(json.loads(files_path.read_text())) in (FILES, FILES | {UPGRADE_FILE}) and
                 json.loads(manifest_path.read_text())["version"] == version):
             return json.loads(manifest_path.read_text())
         raise ValueError("installed release differs from pinned version")

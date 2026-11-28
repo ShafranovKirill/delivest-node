@@ -72,6 +72,22 @@ class InstancePackageTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "installed release differs"):
                 package.install("https://github.com/example/release.tar.gz", self.version, digest, destination)
 
+    def test_upgrade_policy_is_optional_for_install_and_validated_when_present(self):
+        self.assertNotIn("managed-upgrade.json", package.verified_contents(
+            self.archive(), self.version, hashlib.sha256(self.archive()).hexdigest())[0])
+        policy = {"base_version": "1.2.2", "base_server_sha": "f" * 40,
+                  "candidate_server_sha": self.manifest["gitlinks"]["server"],
+                  "compatibility": "compatible"}
+        self.contents["managed-upgrade.json"] = json.dumps(policy).encode()
+        archive = self.archive()
+        contents, _ = package.verified_contents(archive, self.version, hashlib.sha256(archive).hexdigest())
+        self.assertEqual(json.loads(contents["managed-upgrade.json"]), policy)
+        policy["candidate_server_sha"] = "0" * 40
+        self.contents["managed-upgrade.json"] = json.dumps(policy).encode()
+        archive = self.archive()
+        with self.assertRaisesRegex(ValueError, "upgrade policy"):
+            package.verified_contents(archive, self.version, hashlib.sha256(archive).hexdigest())
+
 
 if __name__ == "__main__":
     unittest.main()
