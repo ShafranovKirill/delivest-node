@@ -50,6 +50,10 @@ def start_pg(name, volume, postgres_image):
         "-e", "POSTGRES_PASSWORD=stage4-test", "-e", "POSTGRES_DB=drill",
         "--mount", f"type=volume,src={volume},dst=/var/lib/postgresql/data", postgres_image
     )
+    wait_pg(name)
+
+
+def wait_pg(name):
     wait(lambda: "accepting connections" in docker(
         "exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", check=False
     ))
@@ -91,11 +95,25 @@ def create_volumes(project, keys):
     return result
 
 
-def create_project(directory):
+def create_project(directory, postgres_image):
     (directory / "release").mkdir(parents=True)
     (directory / "deploy/nginx").mkdir(parents=True)
     (directory / "deploy/nginx/gateway.conf.template").write_text("# synthetic package\n")
-    (directory / "docker-compose.yml").write_text("services: {}\n")
+    (directory / "docker-compose.yml").write_text(f"""
+services:
+  postgres:
+    image: {postgres_image}
+    container_name: ${{COMPOSE_PROJECT_NAME}}
+    network_mode: none
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: stage4-test
+      POSTGRES_DB: drill
+    volumes:
+      - postgres_prod_data:/var/lib/postgresql/data
+volumes:
+  postgres_prod_data:
+""")
     (directory / ".env").write_text("SECRET_KEY_BASE=synthetic-test-only\n")
     (directory / "release/release-manifest.json").write_text('{"version":"1.25.0"}\n')
     (directory / "release/.package-sha256").write_text("a" * 64 + "\n")
@@ -106,6 +124,7 @@ def create_project(directory):
 
 def drill(directory):
     backup = load_helper("backup-instance")
+    backup_database = load_helper("backup-database")
     restore = load_helper("restore-instance")
     run_id = "delivest-stage4-" + uuid.uuid4().hex[:12]
     source = run_id + "-source"
@@ -114,6 +133,7 @@ def drill(directory):
     volumes = {}
     sibling_volumes = {}
     recovered = {}
+    compose = []
     began = time.monotonic()
     try:
         s3_config = directory / "s3.json"
@@ -124,7 +144,13 @@ def drill(directory):
         }]}))
         volumes = create_volumes(source, backup.VOLUMES)
         sibling_volumes = create_volumes(sibling, ["postgres_prod_data"])
-        start_pg(source, volumes["postgres_prod_data"], backup.HELPER_IMAGE)
+        source_dir = directory / "source"
+        create_project(source_dir, backup.HELPER_IMAGE)
+        compose_file = source_dir / "docker-compose.yml"
+        compose = ["compose", "-p", source, "--project-directory", str(source_dir), "-f", str(compose_file)]
+        subprocess.run(["docker", *compose, "up", "-d", "--pull", "never", "postgres"],
+                       env={**os.environ, "COMPOSE_PROJECT_NAME": source}, check=True)
+        wait_pg(source)
         start_pg(sibling, sibling_volumes["postgres_prod_data"], backup.HELPER_IMAGE)
         sql(source, "create table orders(id int primary key, media text); "
                     "insert into orders values (42, 'photo.png')")
@@ -136,13 +162,16 @@ def drill(directory):
         aws(endpoint, "create-bucket", "--bucket", "stage4-media")
         wait(lambda: aws(endpoint, "put-object", "--bucket", "stage4-media", "--key",
                          "photo.png", "--body", str(media), check=False))
-        source_dir = directory / "source"
-        create_project(source_dir)
         instance_id = str(uuid.uuid4())
         instance = dict(instance_id=instance_id, project_name=source, placement_revision=1,
-                        project_dir=str(source_dir))
+                        project_dir=str(source_dir), compose_files=[str(compose_file)],
+                        env_file=str(source_dir / ".env"), gateway_port=18080)
         config = {"volumes": {key: {"name": name} for key, name in volumes.items()}}
 
+        logical_dump = directory / "database.dump"
+        database_metadata = backup_database.capture(instance, logical_dump)
+        assert database_metadata["size"] == logical_dump.stat().st_size
+        assert sql(source, "select id from orders") == "42"
         capture_started = time.monotonic()
         docker("stop", source, source + "-s3")
         archive = directory / "backup" / "snapshot.tar.gz"
@@ -168,6 +197,13 @@ def drill(directory):
         assert result["release_version"] == saved["release_version"]
         start_pg(target, recovered["postgres_prod_data"], backup.HELPER_IMAGE)
         object_key = sql(target, "select media from orders where id = 42")
+        docker("exec", target, "createdb", "-U", "postgres", "logical_drill")
+        with logical_dump.open("rb") as contents:
+            subprocess.run(["docker", "exec", "-i", target, "pg_restore", "-U", "postgres",
+                            "--exit-on-error", "-d", "logical_drill"], stdin=contents, check=True)
+        logical_order = docker("exec", target, "psql", "-U", "postgres", "-d", "logical_drill",
+                               "-Atc", "select id from orders")
+        assert logical_order == "42"
         endpoint = start_s3(target + "-s3", recovered["s3_data"], s3_config)
         wait(lambda: aws(endpoint, "list-buckets", check=False))
         restored_media = directory / "restored.png"
@@ -177,6 +213,7 @@ def drill(directory):
         assert sql(sibling, "select id from orders") == "7"
         print(json.dumps({"verified_order": 42, "media_verified": True, "neighbor_available": True,
                           "source_removed_before_restore": True, "wrong_checksum_rejected": True,
+                          "online_postgres_dump_restored": True,
                           "capture_seconds": capture_seconds,
                           "recovery_seconds": round(time.monotonic() - recovery_started, 2),
                           "elapsed_seconds": round(time.monotonic() - began, 2)}))
@@ -185,6 +222,10 @@ def drill(directory):
             subprocess.run(["docker", "logs", "--tail", "25", name], check=False)
         raise
     finally:
+        if compose:
+            subprocess.run(["docker", *compose, "down"],
+                           env={**os.environ, "COMPOSE_PROJECT_NAME": source},
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         for name in [source, sibling, target, source + "-s3", target + "-s3"]:
             remove_container(name)
         for existing in [volumes, sibling_volumes, recovered]:
