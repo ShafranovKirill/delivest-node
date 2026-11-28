@@ -7,6 +7,7 @@ defmodule DelivestNode.Journal do
     Domains,
     Managed,
     PublicSite,
+    RestartGuard,
     Store,
     Update
   }
@@ -148,18 +149,20 @@ defmodule DelivestNode.Journal do
     end
   end
 
-  defp reconcile(path, action, instance, _args) when action in ["start", "stop"] do
-    expected = if action == "start", do: "running", else: "stopped"
-
-    case Compose.status(instance) do
-      {:ok, %{"status" => ^expected} = result} when action in ["start", "stop"] ->
+  defp reconcile(path, "stop", instance, _args) do
+    if RestartGuard.managed?(instance) do
+      if RestartGuard.fenced_stopped?(instance) do
+        {:ok, result} = Compose.status(instance)
         with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
-
-      _ ->
-        {:unknown,
-         %{"reason" => "operation may have applied; inspect the project before retrying"}}
+      else
+        {:new, path, instance}
+      end
+    else
+      reconcile_power(path, "stop", instance)
     end
   end
+
+  defp reconcile(path, "start", instance, _args), do: reconcile_power(path, "start", instance)
 
   defp reconcile(path, "status", instance, _args), do: {:new, path, instance}
 
@@ -303,6 +306,19 @@ defmodule DelivestNode.Journal do
       with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
     else
       _ -> {:new, path, instance}
+    end
+  end
+
+  defp reconcile_power(path, action, instance) do
+    expected = if action == "start", do: "running", else: "stopped"
+
+    case Compose.status(instance) do
+      {:ok, %{"status" => ^expected} = result} ->
+        with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+
+      _ ->
+        {:unknown,
+         %{"reason" => "operation may have applied; inspect the project before retrying"}}
     end
   end
 

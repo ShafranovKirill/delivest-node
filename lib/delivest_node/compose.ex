@@ -76,6 +76,34 @@ defmodule DelivestNode.Compose do
 
   def config(instance), do: configuration(instance)
 
+  def candidate_config(instance, compose_file, env_file) do
+    configuration(%{instance | "compose_files" => [compose_file], "env_file" => env_file})
+  end
+
+  def stop_app(instance) do
+    with {:ok, _} <- configuration(instance),
+         {:ok, _} <- run(instance, ["stop", "gateway", "server", "client"]) do
+      :ok
+    end
+  end
+
+  def migrate(instance) do
+    with {:ok, _} <- configuration(instance),
+         {:ok, _} <-
+           run(instance, [
+             "run",
+             "--rm",
+             "--no-deps",
+             "-T",
+             "server",
+             "bin/delivest",
+             "eval",
+             "Delivest.Release.migrate()"
+           ]) do
+      :ok
+    end
+  end
+
   def delete_preflight(instance) do
     with {:ok, config} <- configuration(instance),
          {:ok, %{"status" => "stopped"}} <- status(instance),

@@ -1,7 +1,13 @@
 defmodule DelivestNode.Update do
-  @moduledoc "Forward-only managed release update with durable checkpoints."
+  @moduledoc """
+  Forward-only managed release update with durable checkpoints.
 
-  alias DelivestNode.{Compose, Config, Managed, Store}
+  Automated updates require a compatible migration policy and identical rendered
+  PostgreSQL, S3, and volume declarations. Changes to those resources need a
+  separate migration procedure.
+  """
+
+  alias DelivestNode.{Compose, Config, Managed, PublicSite, Store}
 
   @sha ~r/\A[0-9a-f]{64}\z/
   @version ~r/\A[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\z/
@@ -92,10 +98,13 @@ defmodule DelivestNode.Update do
          true <- String.trim(current_sha) == reservation["release_sha256"],
          true <- source["version"] != args["release_version"],
          {:ok, %{"status" => "running"}} <- Compose.status(instance),
+         {:ok, current_config} <- Compose.config(instance),
          {:ok, target} <- install_package(instance, args, operation_id),
          {:ok, policy} <- Store.read(Path.join(target, "managed-upgrade.json"), nil),
          {:ok, manifest} <- Store.read(Path.join(target, "release-manifest.json"), nil),
          true <- policy_valid?(policy, source, manifest),
+         {:ok, candidate_config} <- candidate_configuration(instance, target, manifest),
+         true <- stateful_safe?(current_config, candidate_config, manifest),
          :ok <- pull_images(manifest),
          :ok <-
            Store.write(path, %{
@@ -131,6 +140,38 @@ defmodule DelivestNode.Update do
   end
 
   defp policy_valid?(_, _, _), do: false
+
+  defp candidate_configuration(instance, target, manifest) do
+    env_path =
+      Path.join(
+        target,
+        ".candidate-#{Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)}.env"
+      )
+
+    try do
+      with {:ok, env} <- File.read(instance["env_file"]),
+           true <- image_variables_present?(env),
+           :ok <- File.write(env_path, updated_env(env, manifest), [:exclusive]),
+           :ok <- File.chmod(env_path, 0o600) do
+        Compose.candidate_config(instance, Path.join(target, "docker-compose.yml"), env_path)
+      else
+        _ -> {:error, :candidate_configuration_invalid}
+      end
+    after
+      File.rm(env_path)
+    end
+  end
+
+  defp stateful_safe?(current, candidate, manifest) do
+    services = candidate["services"]
+
+    Enum.all?(~w(postgres s3), &(current["services"][&1] == services[&1])) and
+      current["volumes"] == candidate["volumes"] and
+      Enum.all?(~w(server client), fn name ->
+        services[name]["image"] ==
+          "ghcr.io/shafranovkirill/delivest-#{name}@" <> manifest["images"][name]
+      end)
+  end
 
   defp continue(instance, args, id, checkpoint, progress) do
     case checkpoint["stage"] do
@@ -173,10 +214,7 @@ defmodule DelivestNode.Update do
          {:ok, manifest} <- Store.read(Path.join(target, "release-manifest.json"), nil),
          {:ok, compose} <- File.read(Path.join(target, "docker-compose.yml")),
          {:ok, gateway} <- File.read(Path.join(target, "deploy/nginx/gateway.conf.template")),
-         true <-
-           Enum.all?(~w(server client), fn name ->
-             Regex.match?(~r/(?m)^DELIVEST_#{String.upcase(name)}_IMAGE=.+$/, env)
-           end),
+         true <- image_variables_present?(env),
          :ok <- replace_file(Path.join(dir, "docker-compose.yml"), compose),
          :ok <- replace_file(Path.join(dir, "deploy/nginx/gateway.conf.template"), gateway),
          :ok <- replace_file(instance["env_file"], updated_env(env, manifest)),
@@ -191,9 +229,9 @@ defmodule DelivestNode.Update do
   defp migrate_if_needed(_instance, "migrated", _path, _progress), do: :ok
 
   defp migrate_if_needed(instance, _stage, path, progress) do
-    with {:ok, %{"status" => "running"}} <- Compose.up(instance),
+    with :ok <- Compose.stop_app(instance),
          :ok <- stage(path, "migrating", %{}, progress),
-         {:ok, _} <- Compose.rpc(instance, "Delivest.Release.migrate()"),
+         :ok <- Compose.migrate(instance),
          :ok <- stage(path, "migrated", %{}, progress) do
       :ok
     else
@@ -203,7 +241,7 @@ defmodule DelivestNode.Update do
   end
 
   defp verify_if_needed(instance, id, _stage, progress) do
-    with {:ok, %{"status" => "running"}} <- Compose.status(instance),
+    with {:ok, %{"status" => "running"}} <- Compose.run_action(instance, "start"),
          {:ok, config} <- Compose.config(instance),
          {:ok, manifest} <- current_target_manifest(instance, id),
          true <-
@@ -213,13 +251,12 @@ defmodule DelivestNode.Update do
            end),
          {:ok, reservation} <-
            Store.read(Path.join(instance["project_dir"], "reservation.json"), nil),
-         true <-
-           Enum.all?(~w(site api admin), fn purpose ->
-             Config.get(:readiness_adapter, Managed).check(
-               reservation[purpose <> "_hostname"],
-               purpose
-             ) == :ok
-           end) do
+         {:ok, %{"primary_url" => primary}} <- PublicSite.current(instance),
+         {:ok, site_host} <- canonical_hostname(primary),
+         :ok <- Config.get(:readiness_adapter, Managed).check(site_host, "site"),
+         :ok <- Config.get(:readiness_adapter, Managed).check(reservation["api_hostname"], "api"),
+         :ok <-
+           Config.get(:readiness_adapter, Managed).check(reservation["admin_hostname"], "admin") do
       progress.("verified")
       :ok
     else
@@ -228,6 +265,20 @@ defmodule DelivestNode.Update do
          %{"reason" => "updated release readiness needs inspection", "stage" => "verification"}}
     end
   end
+
+  defp canonical_hostname(primary) when is_binary(primary) do
+    uri = URI.parse(primary)
+
+    if uri.scheme == "https" and is_binary(uri.host) and uri.host != "" and
+         uri.port in [nil, 443] and is_nil(uri.userinfo) and uri.path in [nil, ""] and
+         is_nil(uri.query) and is_nil(uri.fragment) and URI.to_string(uri) == primary do
+      {:ok, uri.host}
+    else
+      {:error, :invalid_primary_url}
+    end
+  end
+
+  defp canonical_hostname(_), do: {:error, :invalid_primary_url}
 
   defp current_target_manifest(instance, id) do
     target = Path.join(package_dir(instance, id), "release-manifest.json")
@@ -321,6 +372,12 @@ defmodule DelivestNode.Update do
       key = "DELIVEST_#{String.upcase(name)}_IMAGE"
       value = "ghcr.io/shafranovkirill/delivest-#{name}@" <> manifest["images"][name]
       Regex.replace(~r/(?m)^#{key}=.*$/, content, key <> "=" <> value)
+    end)
+  end
+
+  defp image_variables_present?(env) do
+    Enum.all?(~w(server client), fn name ->
+      Regex.match?(~r/(?m)^DELIVEST_#{String.upcase(name)}_IMAGE=.+$/, env)
     end)
   end
 

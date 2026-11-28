@@ -1,10 +1,13 @@
 defmodule DelivestNode.RestartGuardTest do
   use ExUnit.Case, async: false
 
-  alias DelivestNode.{RestartGuard, Store}
+  alias DelivestNode.{Journal, Registry, RestartGuard, Store}
 
   defmodule Runner do
-    def cmd("docker", ["ps" | _], _options), do: {Process.get(:container_id, "first") <> "\n", 0}
+    def cmd("docker", ["ps" | _], _options),
+      do:
+        {Enum.join(Process.get(:container_ids, [Process.get(:container_id, "first")]), "\n") <>
+           "\n", 0}
 
     def cmd("docker", ["inspect", id], _options) do
       response = %{
@@ -13,8 +16,12 @@ defmodule DelivestNode.RestartGuardTest do
         "Config" => %{
           "Labels" => %{
             "com.docker.compose.project" => Process.get(:container_project, "delivest-test"),
-            "com.docker.compose.service" => "server"
+            "com.docker.compose.service" =>
+              Process.get(:container_service, %{}) |> Map.get(id, "server")
           }
+        },
+        "HostConfig" => %{
+          "RestartPolicy" => %{"Name" => Process.get(:policies, %{}) |> Map.get(id, "always")}
         }
       }
 
@@ -23,6 +30,7 @@ defmodule DelivestNode.RestartGuardTest do
 
     def cmd("docker", ["update", "--restart", policy, id], _options) do
       send(self(), {:restart_policy, policy, id})
+      Process.put(:policies, Map.put(Process.get(:policies, %{}), id, policy))
       {"", 0}
     end
 
@@ -44,12 +52,17 @@ defmodule DelivestNode.RestartGuardTest do
           containers =
             Enum.map(
               ~w(gateway server client postgres s3),
-              &%{"Service" => &1, "State" => "running"}
+              &%{"Service" => &1, "State" => Process.get(:compose_state, "running")}
             )
 
           {Jason.encode!(containers), 0}
 
         "up" in args ->
+          Process.put(:compose_state, "running")
+          {"", 0}
+
+        "stop" in args ->
+          Process.put(:compose_state, "exited")
           {"", 0}
       end
     end
@@ -61,12 +74,18 @@ defmodule DelivestNode.RestartGuardTest do
     File.write!(Path.join(dir, "reservation.json"), "{}")
     File.write!(Path.join(dir, "docker-compose.yml"), "services: {}")
     old = Application.get_env(:delivest_node, :runner)
+    old_state = Application.get_env(:delivest_node, :state_dir)
     Application.put_env(:delivest_node, :runner, Runner)
+    Application.put_env(:delivest_node, :state_dir, dir)
 
     on_exit(fn ->
       if is_nil(old),
         do: Application.delete_env(:delivest_node, :runner),
         else: Application.put_env(:delivest_node, :runner, old)
+
+      if is_nil(old_state),
+        do: Application.delete_env(:delivest_node, :state_dir),
+        else: Application.put_env(:delivest_node, :state_dir, old_state)
 
       File.rm_rf!(dir)
     end)
@@ -78,7 +97,8 @@ defmodule DelivestNode.RestartGuardTest do
         "project_dir" => dir,
         "compose_files" => [Path.join(dir, "docker-compose.yml")],
         "env_file" => nil,
-        "gateway_port" => 18_080
+        "gateway_port" => 18_080,
+        "placement_revision" => 1
       },
       dir: dir
     }
@@ -95,6 +115,9 @@ defmodule DelivestNode.RestartGuardTest do
              RestartGuard.observe(context.instance)
 
     assert_received {:restart_policy, "no", "first"}
+
+    assert [%{"service" => "server", "state" => "tripped"}] =
+             RestartGuard.current(context.instance)
 
     Process.put(:container_id, "second")
     Process.put(:restart_count, 0)
@@ -124,5 +147,46 @@ defmodule DelivestNode.RestartGuardTest do
              RestartGuard.observe(context.instance)
 
     refute_received {:restart_policy, _, _}
+  end
+
+  test "confirmed managed stop fences every service across daemon restart", context do
+    services = ~w(gateway server client postgres s3)
+    Process.put(:container_ids, services)
+    Process.put(:container_service, Map.new(services, &{&1, &1}))
+
+    assert {:ok, %{"status" => "stopped"}} = RestartGuard.stop(context.instance)
+    assert RestartGuard.fenced_stopped?(context.instance)
+    assert Enum.all?(services, &(Process.get(:policies)[&1] == "no"))
+    assert {:ok, %{"status" => "running"}} = RestartGuard.start(context.instance)
+    assert Enum.all?(services, &(Process.get(:policies)[&1] == "always"))
+  end
+
+  test "interrupted stop is only reconciled after Docker restart policy is disabled", context do
+    services = ~w(gateway server client postgres s3)
+    Process.put(:container_ids, services)
+    Process.put(:container_service, Map.new(services, &{&1, &1}))
+
+    registry =
+      start_supervised!({Registry, path: Path.join(context.dir, "instances.json"), name: nil})
+
+    assert {:ok, _} = Registry.put(context.instance, registry)
+
+    command = %{
+      "protocol_version" => 1,
+      "operation_id" => "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "node_id" => "99999999-9999-4999-8999-999999999999",
+      "instance_id" => context.instance["instance_id"],
+      "placement_revision" => 1,
+      "action" => "stop",
+      "args" => %{}
+    }
+
+    assert {:new, path, _} = Journal.claim(command, command["node_id"], registry)
+    Process.put(:compose_state, "exited")
+    assert {:new, ^path, _} = Journal.claim(command, command["node_id"], registry)
+    assert {:ok, _} = RestartGuard.stop(context.instance)
+
+    assert {:complete, "ok", %{"status" => "stopped"}} =
+             Journal.claim(command, command["node_id"], registry)
   end
 end

@@ -10,6 +10,8 @@ defmodule DelivestNode.UpdateTest do
     def cmd("docker", args, _options) do
       cond do
         "config" in args ->
+          candidate? = Enum.any?(args, &String.contains?(&1, ".candidate-"))
+
           services =
             Map.new(~w(gateway server client postgres s3), fn name ->
               service =
@@ -22,7 +24,14 @@ defmodule DelivestNode.UpdateTest do
               image =
                 "ghcr.io/shafranovkirill/delivest-#{name}@sha256:" <> String.duplicate("b", 64)
 
-              {name, Map.put(service, "image", image)}
+              service = Map.put(service, "image", image)
+
+              service =
+                if name == "postgres" and candidate? and Process.get(:stateful_change),
+                  do: Map.put(service, "environment", %{"DB_NAME" => "changed"}),
+                  else: service
+
+              {name, service}
             end)
 
           {Jason.encode!(%{"services" => services}), 0}
@@ -37,16 +46,31 @@ defmodule DelivestNode.UpdateTest do
           {Jason.encode!(states), 0}
 
         "up" in args ->
+          send(self(), :app_started)
           {"", 0}
 
-        "exec" in args ->
+        "stop" in args ->
+          send(self(), :app_stopped)
+          {"", 0}
+
+        "run" in args ->
+          send(self(), :migration_started)
           if Process.get(:migration_failure), do: {"failed", 1}, else: {"ok", 0}
+
+        "exec" in args ->
+          {Jason.encode!(%{
+             "primary_url" => "https://new.example.org",
+             "origins" => ["https://new.example.org"]
+           }), 0}
       end
     end
   end
 
   defmodule Readiness do
-    def check(_hostname, _purpose), do: :ok
+    def check(hostname, purpose) do
+      send(self(), {:ready_check, hostname, purpose})
+      :ok
+    end
   end
 
   setup do
@@ -135,6 +159,12 @@ defmodule DelivestNode.UpdateTest do
     assert {:ok, %{"release_version" => "1.2.3"}} =
              Update.run(context.instance, context.args, context.id)
 
+    assert_received {:ready_check, "new.example.org", "site"}
+    assert_received {:ready_check, "api.example.org", "api"}
+    assert_received :app_stopped
+    assert_received :migration_started
+    assert_received :app_started
+
     assert File.read!(Path.join(context.dir, "docker-compose.yml")) == "new compose"
     assert File.read!(Path.join(context.dir, ".env")) =~ "OTHER_SECRET=keep"
 
@@ -176,6 +206,16 @@ defmodule DelivestNode.UpdateTest do
 
     assert {:ok, %{"release_version" => "1.2.2"}} =
              Store.read(Path.join(context.dir, "reservation.json"), nil)
+  end
+
+  test "candidate stateful service change is rejected before application stop", context do
+    Process.put(:stateful_change, true)
+
+    assert {:error, %{"stage" => "preflight"}} =
+             Update.run(context.instance, context.args, context.id)
+
+    refute_received :app_stopped
+    assert File.read!(Path.join(context.dir, "docker-compose.yml")) == "old compose"
   end
 
   defp manifest(version, sha) do

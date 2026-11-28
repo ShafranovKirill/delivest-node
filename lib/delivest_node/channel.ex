@@ -159,6 +159,9 @@ defmodule DelivestNode.Channel do
               "start" ->
                 RestartGuard.start(instance)
 
+              "stop" ->
+                RestartGuard.stop(instance)
+
               "diagnostics" ->
                 Backup.diagnostics(instance)
 
@@ -309,7 +312,12 @@ defmodule DelivestNode.Channel do
           "placement_revision" => instance["placement_revision"],
           "status" => observed,
           "release_version" => installed_version(instance),
-          "restart_guard" => if(guard_enabled?, do: RestartGuard.observe(instance), else: [])
+          "transfer_ready" => transfer_ready(instance, observed),
+          "restart_guard" =>
+            if(guard_enabled?,
+              do: RestartGuard.observe(instance),
+              else: RestartGuard.current(instance)
+            )
         }
       end)
 
@@ -396,4 +404,19 @@ defmodule DelivestNode.Channel do
       _ -> nil
     end
   end
+
+  defp transfer_ready(instance, "running") do
+    path = Path.join(instance["project_dir"], "transfer.json")
+
+    case DelivestNode.Store.read(path, nil) do
+      {:ok, %{"ready" => true, "operation_id" => id}}
+      when is_binary(id) and byte_size(id) == 36 ->
+        id
+
+      _ ->
+        nil
+    end
+  end
+
+  defp transfer_ready(_instance, _status), do: nil
 end
