@@ -114,7 +114,7 @@ services:
 volumes:
   postgres_prod_data:
 """)
-    (directory / ".env").write_text("SECRET_KEY_BASE=synthetic-test-only\n")
+    (directory / ".env").write_text("SECRET_KEY_BASE=synthetic-test-only\nDB_NAME=drill\nDB_USER=postgres\n")
     (directory / "release/release-manifest.json").write_text('{"version":"1.25.0"}\n')
     (directory / "release/.package-sha256").write_text("a" * 64 + "\n")
     (directory / "reservation.json").write_text(json.dumps(
@@ -152,7 +152,9 @@ def drill(directory):
                        env={**os.environ, "COMPOSE_PROJECT_NAME": source}, check=True)
         wait_pg(source)
         start_pg(sibling, sibling_volumes["postgres_prod_data"], backup.HELPER_IMAGE)
-        sql(source, "create table orders(id int primary key, media text); "
+        sql(source, "create table schema_migrations(version bigint); "
+                    "insert into schema_migrations values (20261128000000); "
+                    "create table orders(id int primary key, media text); "
                     "insert into orders values (42, 'photo.png')")
         sql(sibling, "create table orders(id int primary key); insert into orders values (7)")
         endpoint = start_s3(source + "-s3", volumes["s3_data"], s3_config)
@@ -188,6 +190,17 @@ def drill(directory):
         else:
             raise AssertionError("incorrect archive digest accepted")
         assert not (directory / "corrupt").exists()
+
+        verifier = ROOT / "priv/verify-recovery-drill.py"
+        with archive.open("rb") as snapshot:
+            verified = subprocess.run(
+                ["python3", str(verifier), saved["sha256"], instance_id],
+                stdin=snapshot, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, check=True,
+            )
+        assert json.loads(verified.stdout)["checks"] == [
+            "archive_integrity", "postgres_boot", "application_schema", "media_files"
+        ]
 
         recovery_started = time.monotonic()
         result = restore.restore(archive, saved["sha256"], directory / "target")
