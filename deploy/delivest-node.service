@@ -1,0 +1,25 @@
+[Unit]
+Description=Delivest Node
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=exec
+User=delivest-node
+Group=delivest-node
+SupplementaryGroups=docker
+WorkingDirectory=/opt/delivest-node
+Environment=DELIVEST_NODE_STATE_DIR=/var/lib/delivest-node
+EnvironmentFile=/etc/delivest-node/environment
+ExecStart=/opt/delivest-node/bin/delivest_node start
+Restart=always
+RestartSec=5
+StateDirectory=delivest-node
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/delivest-node /srv/delivest
+
+[Install]
+WantedBy=multi-user.target

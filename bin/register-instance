@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+json_file=${1:?usage: register-instance instance.json}
+node_bin=${DELIVEST_NODE_BIN:-/opt/delivest-node/bin/delivest_node}
+test -f "$json_file"
+encoded=$(base64 -w0 < "$json_file")
+exec "$node_bin" rpc "DelivestNode.CLI.register_base64(\"$encoded\")"

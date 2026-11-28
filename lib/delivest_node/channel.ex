@@ -1,0 +1,248 @@
+defmodule DelivestNode.Channel do
+  use Slipstream, restart: :permanent
+
+  require Logger
+
+  alias DelivestNode.{Compose, Config, Journal, Metrics, Registry}
+
+  def start_link(identity), do: Slipstream.start_link(__MODULE__, identity, name: __MODULE__)
+
+  def socket_uri(base) do
+    uri = URI.parse(String.trim_trailing(base, "/"))
+
+    if uri.scheme == "http" and uri.host not in ["localhost", "127.0.0.1", "::1"],
+      do: raise(ArgumentError, "Bastion requires HTTPS outside loopback")
+
+    scheme =
+      case uri.scheme do
+        "http" -> "ws"
+        "https" -> "wss"
+        other -> other
+      end
+
+    URI.to_string(%{uri | scheme: scheme, path: (uri.path || "") <> "/node/websocket"})
+  end
+
+  @impl Slipstream
+  def init(%{"node_id" => id, "credential" => credential}) do
+    socket =
+      new_socket()
+      |> assign(
+        node_id: id,
+        topic: "node:" <> id,
+        busy: nil,
+        pending: [],
+        heartbeat_task: nil,
+        heartbeat_timer: nil,
+        previous_cpu: nil
+      )
+
+    {:ok,
+     connect!(socket,
+       uri: socket_uri(Config.get(:bastion_url)),
+       headers: [{"x-delivest-node-token", credential}],
+       reconnect_after_msec: [1_000, 2_000, 5_000, 10_000, 30_000],
+       rejoin_after_msec: [1_000, 5_000, 30_000]
+     )}
+  end
+
+  @impl Slipstream
+  def handle_connect(socket),
+    do: {:ok, join(socket, socket.assigns.topic, %{"protocol_version" => 1})}
+
+  @impl Slipstream
+  def handle_join(_topic, _reply, socket) do
+    {:ok, schedule_heartbeat(socket, 0)}
+  end
+
+  @impl Slipstream
+  def handle_message(topic, "command", payload, socket) when topic == socket.assigns.topic do
+    id = payload["operation_id"]
+
+    cond do
+      socket.assigns.busy && socket.assigns.busy.id == id ->
+        push(socket, topic, "command_ack", %{"operation_id" => id})
+        {:ok, socket}
+
+      socket.assigns.busy ->
+        pending = socket.assigns.pending
+
+        pending =
+          if Enum.any?(pending, &(&1["operation_id"] == id)),
+            do: pending,
+            else: pending ++ [payload]
+
+        {:ok, assign(socket, pending: pending)}
+
+      true ->
+        execute_command(payload, socket)
+    end
+  end
+
+  def handle_message(_topic, _event, _payload, socket), do: {:ok, socket}
+
+  defp execute_command(payload, socket) do
+    id = payload["operation_id"]
+
+    case Journal.claim(payload, socket.assigns.node_id) do
+      {:new, path, instance} ->
+        push(socket, socket.assigns.topic, "command_ack", %{"operation_id" => id})
+
+        push(socket, socket.assigns.topic, "command_progress", %{
+          "operation_id" => id,
+          "progress" => %{"stage" => "executing"}
+        })
+
+        task =
+          Task.Supervisor.async_nolink(DelivestNode.TaskSupervisor, fn ->
+            Compose.run_action(instance, payload["action"])
+          end)
+
+        {:ok, assign(socket, busy: %{id: id, path: path, task: task})}
+
+      {:complete, status, result} ->
+        push(socket, socket.assigns.topic, "command_ack", %{"operation_id" => id})
+        {:ok, send_result(socket, id, status, result)}
+
+      {:unknown, reason} ->
+        push(socket, socket.assigns.topic, "command_ack", %{"operation_id" => id})
+        {:ok, send_result(socket, id, "unknown", reason)}
+
+      {:error, reason} ->
+        {:ok, send_result(socket, id, "error", %{"reason" => reason})}
+    end
+  end
+
+  @impl Slipstream
+  def handle_info({:heartbeat, token}, %{assigns: %{heartbeat_timer: {_timer, token}}} = socket) do
+    if socket.assigns.heartbeat_task do
+      {:noreply, socket}
+    else
+      previous = socket.assigns.previous_cpu
+
+      task =
+        Task.Supervisor.async_nolink(DelivestNode.TaskSupervisor, fn ->
+          collect_heartbeat(previous)
+        end)
+
+      {:noreply, assign(socket, heartbeat_task: task, heartbeat_timer: nil)}
+    end
+  end
+
+  def handle_info({:heartbeat, _stale}, socket), do: {:noreply, socket}
+
+  def handle_info(:next_command, %{assigns: %{busy: busy}} = socket) when not is_nil(busy),
+    do: {:noreply, socket}
+
+  def handle_info(:next_command, socket) do
+    case socket.assigns.pending do
+      [payload | rest] ->
+        {:ok, updated} = execute_command(payload, assign(socket, pending: rest))
+        {:noreply, updated}
+
+      [] ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_info({ref, result}, %{assigns: %{busy: %{task: %{ref: ref}} = busy}} = socket) do
+    Process.demonitor(ref, [:flush])
+    {status, output} = outcome(result)
+    status = persist_outcome(busy.path, status, output)
+    send(self(), :next_command)
+    {:noreply, socket |> send_result(busy.id, status, output) |> assign(busy: nil)}
+  end
+
+  def handle_info(
+        {:DOWN, ref, :process, _pid, _reason},
+        %{assigns: %{busy: %{task: %{ref: ref}} = busy}} = socket
+      ) do
+    output = %{"reason" => "command interrupted; project state requires reconciliation"}
+    _ = Journal.finish(busy.path, "unknown", output)
+    send(self(), :next_command)
+    {:noreply, socket |> send_result(busy.id, "unknown", output) |> assign(busy: nil)}
+  end
+
+  def handle_info({ref, {payload, cpu}}, %{assigns: %{heartbeat_task: %{ref: ref}}} = socket) do
+    Process.demonitor(ref, [:flush])
+    push(socket, socket.assigns.topic, "heartbeat", payload)
+    {:noreply, socket |> assign(heartbeat_task: nil, previous_cpu: cpu) |> schedule_heartbeat()}
+  end
+
+  def handle_info(
+        {:DOWN, ref, :process, _pid, _reason},
+        %{assigns: %{heartbeat_task: %{ref: ref}}} = socket
+      ) do
+    {:noreply, socket |> assign(heartbeat_task: nil) |> schedule_heartbeat()}
+  end
+
+  def handle_info(_message, socket), do: {:noreply, socket}
+
+  @impl Slipstream
+  def handle_disconnect(_reason, socket), do: reconnect(socket)
+
+  @impl Slipstream
+  def handle_topic_close(topic, _reason, socket),
+    do: rejoin(socket, topic, %{"protocol_version" => 1})
+
+  defp collect_heartbeat(previous_cpu) do
+    {metrics, current_cpu} = Metrics.collect(previous_cpu)
+
+    instances =
+      Registry.list()
+      |> Enum.map(fn instance ->
+        observed =
+          case Compose.status(instance) do
+            {:ok, result} -> result["status"]
+            _ -> "unknown"
+          end
+
+        %{
+          "instance_id" => instance["instance_id"],
+          "placement_revision" => instance["placement_revision"],
+          "status" => observed
+        }
+      end)
+
+    payload = %{
+      "sample_id" => Base.encode16(:crypto.strong_rand_bytes(16), case: :lower),
+      "version" => Config.version(),
+      "sampled_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
+      "metrics" => metrics,
+      "instances" => instances
+    }
+
+    {payload, current_cpu}
+  end
+
+  defp outcome({:ok, result}), do: {"ok", result}
+  defp outcome({:error, result}), do: {"error", result}
+  defp outcome(_), do: {"unknown", %{"reason" => "command result unavailable"}}
+
+  defp persist_outcome(path, status, output) do
+    case Journal.finish(path, status, output) do
+      :ok -> status
+      _ -> "unknown"
+    end
+  end
+
+  defp send_result(socket, id, status, result) do
+    push(socket, socket.assigns.topic, "command_result", %{
+      "operation_id" => id,
+      "status" => status,
+      "result" => result
+    })
+
+    socket
+  end
+
+  defp schedule_heartbeat(socket, delay \\ nil) do
+    if socket.assigns.heartbeat_timer,
+      do: Process.cancel_timer(elem(socket.assigns.heartbeat_timer, 0))
+
+    delay = if is_nil(delay), do: Config.get(:heartbeat_ms, 30_000), else: delay
+    token = make_ref()
+    timer = Process.send_after(self(), {:heartbeat, token}, delay)
+    assign(socket, heartbeat_timer: {timer, token})
+  end
+end
