@@ -5,6 +5,7 @@ defmodule DelivestNode.Channel do
 
   alias DelivestNode.{
     Compose,
+    Backup,
     Config,
     Domains,
     Infrastructure,
@@ -131,6 +132,14 @@ defmodule DelivestNode.Channel do
                 Managed.cleanup(instance, fn stage ->
                   send(channel, {:domain_progress, id, stage})
                 end)
+
+              "backup" ->
+                Backup.run(instance, payload["args"], id, fn stage ->
+                  send(channel, {:domain_progress, id, stage})
+                end)
+
+              "diagnostics" ->
+                Backup.diagnostics(instance)
 
               action
               when action in [

@@ -1,7 +1,7 @@
 defmodule DelivestNode.Journal do
-  alias DelivestNode.{Compose, Config, Domains, Managed, PublicSite, Store}
+  alias DelivestNode.{Backup, Compose, Config, Domains, Managed, PublicSite, Store}
 
-  @actions ~w(status start stop domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup)
+  @actions ~w(status start stop diagnostics backup domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup)
 
   def claim(command, node_id, registry \\ DelivestNode.Registry) do
     with {:ok, id, instance, action} <- validate(command, node_id, registry) do
@@ -148,6 +148,21 @@ defmodule DelivestNode.Journal do
 
   defp reconcile(path, "status", instance, _args), do: {:new, path, instance}
 
+  defp reconcile(path, "diagnostics", instance, _args), do: {:new, path, instance}
+
+  defp reconcile(path, "backup", instance, args) do
+    case Backup.reconcile(instance, args) do
+      :resume ->
+        {:new, path, instance}
+
+      {:complete, result} ->
+        with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+
+      {:error, reason} ->
+        {:unknown, %{"reason" => reason}}
+    end
+  end
+
   defp reconcile(path, "instance_create", instance, args) do
     if Managed.stage(instance) == "ready" do
       result = %{
@@ -250,7 +265,15 @@ defmodule DelivestNode.Journal do
     end
   end
 
-  defp valid_args?(action, args) when action in ~w(status start stop), do: args == %{}
+  defp valid_args?(action, args) when action in ~w(status start stop diagnostics), do: args == %{}
+
+  defp valid_args?("backup", args) do
+    Enum.sort(Map.keys(args)) == ~w(backup_id token upload_url) and
+      valid_uuid?(args["backup_id"]) and is_binary(args["token"]) and
+      byte_size(args["token"]) in 16..2048 and
+      String.match?(args["token"], ~r/\A[A-Za-z0-9_.~-]+\z/) and
+      Backup.valid_upload_url?(args["upload_url"], args["backup_id"])
+  end
 
   defp valid_args?("instance_create", args), do: Managed.valid_args?(args)
 
@@ -325,6 +348,13 @@ defmodule DelivestNode.Journal do
   defp valid_uuid?(_), do: false
 
   defp fingerprint(command) do
+    command =
+      if command["action"] == "backup" do
+        update_in(command, ["args"], &Map.take(&1, ["backup_id"]))
+      else
+        command
+      end
+
     command
     |> Map.take(
       ~w(protocol_version operation_id node_id instance_id placement_revision action args)

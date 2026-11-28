@@ -73,6 +73,15 @@ defmodule DelivestNode.Compose do
     run(instance, ["exec", "-T", "server", "bin/delivest", "rpc", expression])
   end
 
+  def config(instance), do: configuration(instance)
+
+  def recent_log_line_count(instance) do
+    case run(instance, ["logs", "--tail", "50", "--no-color", "server", "gateway"]) do
+      {:ok, output} -> min(length(String.split(output, "\n", trim: true)), 100)
+      _ -> nil
+    end
+  end
+
   def configuration(instance) do
     with {:ok, output} <- run(instance, ["config", "--format", "json"]),
          {:ok, %{"services" => services} = config} <- Jason.decode(json_body(output)),

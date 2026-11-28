@@ -16,9 +16,11 @@ defmodule DelivestNode.JournalTest do
     original_state = Application.get_env(:delivest_node, :state_dir)
     original_runner = Application.get_env(:delivest_node, :runner)
     original_router = Application.get_env(:delivest_node, :router_adapter)
+    original_bastion_url = Application.get_env(:delivest_node, :bastion_url)
     Application.put_env(:delivest_node, :state_dir, dir)
     Application.put_env(:delivest_node, :runner, DelivestNode.FakeRunner)
     Application.put_env(:delivest_node, :router_adapter, FakeRouter)
+    Application.put_env(:delivest_node, :bastion_url, "https://bastion.example.org")
     server = start_supervised!({Registry, path: Path.join(dir, "instances.json"), name: nil})
     id = "11111111-1111-4111-8111-111111111111"
     node = "99999999-9999-4999-8999-999999999999"
@@ -40,6 +42,7 @@ defmodule DelivestNode.JournalTest do
       Application.put_env(:delivest_node, :state_dir, original_state)
       Application.put_env(:delivest_node, :runner, original_runner)
       Application.put_env(:delivest_node, :router_adapter, original_router)
+      Application.put_env(:delivest_node, :bastion_url, original_bastion_url)
       File.rm_rf!(dir)
     end)
 
@@ -147,6 +150,48 @@ defmodule DelivestNode.JournalTest do
 
     assert {:complete, "ok", %{"released" => true}} =
              Journal.claim(command, context.node, context.server)
+  end
+
+  test "backup replay accepts a rotated token without writing it to the journal", context do
+    id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+    args = %{
+      "backup_id" => id,
+      "upload_url" => "https://bastion.example.org/agent/backups/snapshots/#{id}",
+      "token" => String.duplicate("a", 32)
+    }
+
+    command = %{command(context) | "action" => "backup", "args" => args}
+    assert {:new, path, _} = Journal.claim(command, context.node, context.server)
+    refute File.read!(path) =~ args["token"]
+
+    rotated = put_in(command, ["args", "token"], String.duplicate("b", 32))
+    assert {:new, ^path, _} = Journal.claim(rotated, context.node, context.server)
+
+    assert {:error, _} =
+             Journal.claim(
+               put_in(rotated, ["args", "backup_id"], "cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+               context.node,
+               context.server
+             )
+
+    assert {:error, _} =
+             Journal.claim(
+               put_in(
+                 rotated,
+                 ["args", "upload_url"],
+                 "https://other.example.org/agent/backups/snapshots/#{id}"
+               ),
+               context.node,
+               context.server
+             )
+
+    assert {:error, _} =
+             Journal.claim(
+               put_in(rotated, ["args", "token"], "bad\nheader = bad"),
+               context.node,
+               context.server
+             )
   end
 
   defp domain_command(context) do
