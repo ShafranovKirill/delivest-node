@@ -32,6 +32,7 @@ defmodule DelivestNode.Channel do
         topic: "node:" <> id,
         busy: nil,
         pending: [],
+        connected: false,
         heartbeat_task: nil,
         heartbeat_timer: nil,
         previous_cpu: nil
@@ -52,11 +53,12 @@ defmodule DelivestNode.Channel do
 
   @impl Slipstream
   def handle_join(_topic, _reply, socket) do
-    {:ok, schedule_heartbeat(socket, 0)}
+    {:ok, socket |> assign(connected: true) |> schedule_heartbeat(0)}
   end
 
   @impl Slipstream
-  def handle_message(topic, "command", payload, socket) when topic == socket.assigns.topic do
+  def handle_message(topic, "command", payload, socket)
+      when topic == socket.assigns.topic and socket.assigns.connected do
     id = payload["operation_id"]
 
     cond do
@@ -98,7 +100,7 @@ defmodule DelivestNode.Channel do
             Compose.run_action(instance, payload["action"])
           end)
 
-        {:ok, assign(socket, busy: %{id: id, path: path, task: task})}
+        {:ok, assign(socket, busy: %{id: id, action: payload["action"], path: path, task: task})}
 
       {:complete, status, result} ->
         push(socket, socket.assigns.topic, "command_ack", %{"operation_id" => id})
@@ -134,10 +136,17 @@ defmodule DelivestNode.Channel do
   def handle_info(:next_command, %{assigns: %{busy: busy}} = socket) when not is_nil(busy),
     do: {:noreply, socket}
 
+  def handle_info(:next_command, %{assigns: %{connected: false}} = socket),
+    do: {:noreply, socket}
+
   def handle_info(:next_command, socket) do
     case socket.assigns.pending do
       [payload | rest] ->
         {:ok, updated} = execute_command(payload, assign(socket, pending: rest))
+
+        if is_nil(updated.assigns.busy) and updated.assigns.pending != [],
+          do: send(self(), :next_command)
+
         {:noreply, updated}
 
       [] ->
@@ -147,7 +156,7 @@ defmodule DelivestNode.Channel do
 
   def handle_info({ref, result}, %{assigns: %{busy: %{task: %{ref: ref}} = busy}} = socket) do
     Process.demonitor(ref, [:flush])
-    {status, output} = outcome(result)
+    {status, output} = outcome(result, busy.action)
     status = persist_outcome(busy.path, status, output)
     send(self(), :next_command)
     {:noreply, socket |> send_result(busy.id, status, output) |> assign(busy: nil)}
@@ -179,11 +188,12 @@ defmodule DelivestNode.Channel do
   def handle_info(_message, socket), do: {:noreply, socket}
 
   @impl Slipstream
-  def handle_disconnect(_reason, socket), do: reconnect(socket)
+  def handle_disconnect(_reason, socket),
+    do: reconnect(assign(socket, connected: false, pending: []))
 
   @impl Slipstream
   def handle_topic_close(topic, _reason, socket),
-    do: rejoin(socket, topic, %{"protocol_version" => 1})
+    do: rejoin(assign(socket, connected: false, pending: []), topic, %{"protocol_version" => 1})
 
   defp collect_heartbeat(previous_cpu) do
     {metrics, current_cpu} = Metrics.collect(previous_cpu)
@@ -215,9 +225,15 @@ defmodule DelivestNode.Channel do
     {payload, current_cpu}
   end
 
-  defp outcome({:ok, result}), do: {"ok", result}
-  defp outcome({:error, result}), do: {"error", result}
-  defp outcome(_), do: {"unknown", %{"reason" => "command result unavailable"}}
+  defp outcome({:ok, result}, _action), do: {"ok", result}
+
+  defp outcome({:error, _result}, action) when action in ["start", "stop"],
+    do:
+      {"unknown",
+       %{"reason" => "Docker action may have changed the project; awaiting reconciliation"}}
+
+  defp outcome({:error, result}, _action), do: {"error", result}
+  defp outcome(_, _action), do: {"unknown", %{"reason" => "command result unavailable"}}
 
   defp persist_outcome(path, status, output) do
     case Journal.finish(path, status, output) do

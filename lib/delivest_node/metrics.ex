@@ -56,8 +56,8 @@ defmodule DelivestNode.Metrics do
   end
 
   defp disk_usage do
-    DelivestNode.Registry.list()
-    |> Enum.map(& &1["project_dir"])
+    (Config.get(:disk_paths, ["/var/lib/docker"]) ++
+       Enum.map(DelivestNode.Registry.list(), & &1["project_dir"]))
     |> Enum.uniq()
     |> Enum.flat_map(fn dir ->
       case Config.get(:runner, DelivestNode.Shell).cmd("df", ["-Pk", dir]) do

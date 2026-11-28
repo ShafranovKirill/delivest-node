@@ -10,7 +10,7 @@ mix test
 scripts/build-release.sh 0.1.0
 ```
 
-The archive and SHA-256 file are written to `dist/`. Install the release at `/opt/delivest-node`, install `deploy/delivest-node.service`, and set `BASTION_URL` and a one-time `DELIVEST_NODE_REGISTRATION_TOKEN` in `/etc/delivest-node/environment`. The service registers once and stores its individual credential in `/var/lib/delivest-node/identity.json` with private permissions. Remove the one-time token from the environment after registration. `DELIVEST_NODE_STATE_DIR` overrides the state path.
+The archive and SHA-256 file are written to `dist/`. Install the release at `/opt/delivest-node`, install `deploy/delivest-node.service`, and set `BASTION_URL` and a one-time `DELIVEST_NODE_REGISTRATION_TOKEN` in `/etc/delivest-node/environment`. Run `systemctl enable --now delivest-node` to start it and enable startup after reboot. The service registers once and stores its individual credential in `/var/lib/delivest-node/identity.json` with private permissions. Remove the one-time token from the environment after registration. `DELIVEST_NODE_STATE_DIR` overrides the state path.
 
 Register each existing Compose project using a local JSON file:
 
@@ -30,4 +30,6 @@ Run `bin/register-instance instance.json` while the service is running. The comm
 
 The initial registration request is `POST /node/register` with a one-time token and protocol version 1. Subsequent traffic uses `/node/websocket` with the individual credential in `x-delivest-node-token` and topic `node:<node_id>`. Bastion sends commands with an operation ID, instance ID, and placement revision. Node writes the command journal before Docker runs. A repeated completed operation returns its saved result. After an interrupted action, Node checks the selected project and reports an unknown result when that check cannot prove completion.
 
-When Bastion rotates the node credential, place the new `node_id` and `credential` in a private JSON file and run `bin/replace-credential replacement.json` on the host. Node verifies the unchanged ID, stores the replacement credential, and reconnects with it. Revoke the previous credential in Bastion after the new connection succeeds.
+`DELIVEST_NODE_DISK_PATHS` is an optional comma-separated list of host paths for disk metrics. It defaults to `/var/lib/docker`; the registered project directories are always included. Set it to the actual Docker data root when Docker uses a different path.
+
+When Bastion rotates the node credential, place the new `node_id` and `credential` in a JSON file accessible to the service user with mode `0600`, then run `bin/replace-credential replacement.json` on the host. Node verifies the unchanged ID, stores the replacement credential, and reconnects with it. Bastion invalidates the old credential when issuing the replacement.

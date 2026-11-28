@@ -64,6 +64,33 @@ defmodule DelivestNode.JournalTest do
     assert_received {:docker, _}
   end
 
+  test "a previously unknown stop becomes successful when its project is confirmed stopped",
+       context do
+    command = command(context)
+    assert {:new, path, _} = Journal.claim(command, context.node, context.server)
+    assert :ok = Journal.finish(path, "unknown", %{"reason" => "transport interrupted"})
+
+    config = %{
+      "services" =>
+        Map.new(~w(gateway server client postgres s3), fn name ->
+          service =
+            if name == "gateway",
+              do: %{"ports" => [%{"published" => 18080, "host_ip" => "127.0.0.1"}]},
+              else: %{}
+
+          {name, service}
+        end)
+    }
+
+    ps = Enum.map(~w(gateway server client postgres s3), &%{"Service" => &1, "State" => "exited"})
+    Process.put(:docker_replies, [{Jason.encode!(config), 0}, {Jason.encode!(ps), 0}])
+
+    assert {:complete, "ok", %{"status" => "stopped"}} =
+             Journal.claim(command, context.node, context.server)
+
+    assert {:ok, %{"status" => "ok"}} = Journal.result(command["operation_id"])
+  end
+
   defp command(context) do
     %{
       "protocol_version" => 1,

@@ -93,6 +93,9 @@ defmodule DelivestNode.Journal do
   defp existing(path, fingerprint, instance) do
     with {:ok, %{"fingerprint" => ^fingerprint} = entry} <- Store.read(path, nil) do
       case entry do
+        %{"state" => "complete", "status" => "unknown", "action" => action} ->
+          reconcile(path, action, instance)
+
         %{"state" => "complete", "status" => status, "result" => result} ->
           {:complete, status, result}
 
