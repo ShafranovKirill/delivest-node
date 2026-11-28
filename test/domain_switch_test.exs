@@ -110,13 +110,18 @@ defmodule DelivestNode.DomainSwitchTest do
     assert {:ok, _} = Store.read(snapshot_path(context), nil)
   end
 
-  test "late rollback rejects a later primary switch without changing route or runtime", _context do
+  test "late rollback rejects a later primary switch without changing route or runtime",
+       _context do
     assert {:ok, %{"activated" => true}} =
              Domains.run_action(@instance, "domain_activate", args())
 
     later = %{
       "primary_url" => "https://third.example.org",
-      "origins" => ["https://old.example.org", "https://new.example.org", "https://third.example.org"]
+      "origins" => [
+        "https://old.example.org",
+        "https://new.example.org",
+        "https://third.example.org"
+      ]
     }
 
     Process.put(:public_site, later)
