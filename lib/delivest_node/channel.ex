@@ -3,7 +3,7 @@ defmodule DelivestNode.Channel do
 
   require Logger
 
-  alias DelivestNode.{Compose, Config, Journal, Metrics, Registry}
+  alias DelivestNode.{Compose, Config, Domains, Infrastructure, Journal, Metrics, Registry}
 
   def start_link(identity), do: Slipstream.start_link(__MODULE__, identity, name: __MODULE__)
 
@@ -95,9 +95,19 @@ defmodule DelivestNode.Channel do
           "progress" => %{"stage" => "executing"}
         })
 
+        channel = self()
+
         task =
           Task.Supervisor.async_nolink(DelivestNode.TaskSupervisor, fn ->
-            Compose.run_action(instance, payload["action"])
+            case payload["action"] do
+              action when action in ["domain_prepare", "domain_release"] ->
+                Domains.run_action(instance, action, payload["args"], fn stage ->
+                  send(channel, {:domain_progress, id, stage})
+                end)
+
+              action ->
+                Compose.run_action(instance, action)
+            end
           end)
 
         {:ok, assign(socket, busy: %{id: id, action: payload["action"], path: path, task: task})}
@@ -132,6 +142,15 @@ defmodule DelivestNode.Channel do
   end
 
   def handle_info({:heartbeat, _stale}, socket), do: {:noreply, socket}
+
+  def handle_info({:domain_progress, id, stage}, %{assigns: %{busy: %{id: id}}} = socket) do
+    push(socket, socket.assigns.topic, "command_progress", %{
+      "operation_id" => id,
+      "progress" => %{"stage" => stage}
+    })
+
+    {:noreply, socket}
+  end
 
   def handle_info(:next_command, %{assigns: %{busy: busy}} = socket) when not is_nil(busy),
     do: {:noreply, socket}
@@ -219,6 +238,7 @@ defmodule DelivestNode.Channel do
       "version" => Config.version(),
       "sampled_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
       "metrics" => metrics,
+      "infrastructure" => Infrastructure.collect(),
       "instances" => instances
     }
 
@@ -226,6 +246,13 @@ defmodule DelivestNode.Channel do
   end
 
   defp outcome({:ok, result}, _action), do: {"ok", result}
+
+  defp outcome({:error, %{"reason" => reason}}, action)
+       when action in ["domain_prepare", "domain_release"] and is_binary(reason) do
+    if String.contains?(reason, "rollback failed"),
+      do: {"unknown", %{"reason" => "route rollback failed; inspect the host"}},
+      else: {"error", %{"reason" => reason}}
+  end
 
   defp outcome({:error, _result}, action) when action in ["start", "stop"],
     do:

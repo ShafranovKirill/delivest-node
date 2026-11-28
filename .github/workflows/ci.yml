@@ -18,8 +18,11 @@ jobs:
       - run: mix format --check-formatted
       - run: mix compile --warnings-as-errors
       - run: mix test
+      - run: python3 -m unittest discover -s test -p 'test_*.py'
+      - run: bash -n deploy/install-node.sh scripts/build-release.sh
       - run: scripts/build-release.sh
       - run: cd dist && sha256sum -c ./*.sha256
+      - run: python3 scripts/verify-release-artifact.py
       - uses: actions/upload-artifact@v4
         with:
           name: delivest-node-release

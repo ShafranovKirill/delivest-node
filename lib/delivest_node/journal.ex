@@ -1,7 +1,7 @@
 defmodule DelivestNode.Journal do
-  alias DelivestNode.{Compose, Config, Store}
+  alias DelivestNode.{Compose, Config, Domains, Store}
 
-  @actions ~w(status start stop)
+  @actions ~w(status start stop domain_prepare domain_release)
 
   def claim(command, node_id, registry \\ DelivestNode.Registry) do
     with {:ok, id, instance, action} <- validate(command, node_id, registry) do
@@ -27,7 +27,7 @@ defmodule DelivestNode.Journal do
           if sync == :ok, do: {:new, path, instance}, else: {:error, "cannot save operation"}
 
         {:error, :eexist} ->
-          existing(path, fingerprint, instance)
+          existing(path, fingerprint, instance, command["args"])
 
         _ ->
           {:error, "cannot save operation"}
@@ -77,7 +77,7 @@ defmodule DelivestNode.Journal do
     with true <- id_node == node_id,
          true <- String.match?(id, ~r/\A[0-9a-fA-F-]{36}\z/),
          true <- action in @actions,
-         true <- args == %{},
+         true <- valid_args?(action, args),
          {:ok, instance} <- DelivestNode.Registry.get(instance_id, registry),
          true <- instance["placement_revision"] == revision,
          :ok <- File.mkdir_p(journal_dir()),
@@ -90,17 +90,17 @@ defmodule DelivestNode.Journal do
 
   defp validate(_, _, _), do: {:error, "invalid command"}
 
-  defp existing(path, fingerprint, instance) do
+  defp existing(path, fingerprint, instance, args) do
     with {:ok, %{"fingerprint" => ^fingerprint} = entry} <- Store.read(path, nil) do
       case entry do
         %{"state" => "complete", "status" => "unknown", "action" => action} ->
-          reconcile(path, action, instance)
+          reconcile(path, action, instance, args)
 
         %{"state" => "complete", "status" => status, "result" => result} ->
           {:complete, status, result}
 
         %{"state" => "running", "action" => action} ->
-          reconcile(path, action, instance)
+          reconcile(path, action, instance, args)
 
         _ ->
           {:unknown, %{"reason" => "operation journal is incomplete"}}
@@ -110,7 +110,7 @@ defmodule DelivestNode.Journal do
     end
   end
 
-  defp reconcile(path, action, instance) do
+  defp reconcile(path, action, instance, _args) when action in ["start", "stop"] do
     expected = if action == "start", do: "running", else: "stopped"
 
     case Compose.status(instance) do
@@ -122,6 +122,68 @@ defmodule DelivestNode.Journal do
          %{"reason" => "operation may have applied; inspect the project before retrying"}}
     end
   end
+
+  defp reconcile(path, "status", instance, _args), do: {:new, path, instance}
+
+  defp reconcile(path, "domain_prepare", instance, args) do
+    case Domains.inspect(instance, args) do
+      {:ok, %{"verified" => true} = result} ->
+        with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+
+      {:ok, %{"state" => state}} when state in ["absent", "preparing"] ->
+        {:new, path, instance}
+
+      _ ->
+        {:unknown, %{"reason" => "domain route could not be reconciled"}}
+    end
+  end
+
+  defp reconcile(path, "domain_release", instance, args) do
+    case Domains.inspect(instance, args) do
+      {:ok, %{"state" => "absent"}} ->
+        result = %{
+          "hostname" => args["hostname"],
+          "binding_id" => args["binding_id"],
+          "released" => true
+        }
+
+        with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+
+      {:ok, %{"state" => state}} when state in ["active", "preparing"] ->
+        {:new, path, instance}
+
+      _ ->
+        {:unknown, %{"reason" => "domain release could not be reconciled"}}
+    end
+  end
+
+  defp valid_args?(action, args) when action in ~w(status start stop), do: args == %{}
+
+  defp valid_args?(action, args) when action in ~w(domain_prepare domain_release) do
+    required = ~w(hostname purpose binding_id)
+
+    allowed = required ++ ["expected_addresses"]
+
+    hostname = args["hostname"]
+    binding = args["binding_id"]
+    addresses = Map.get(args, "expected_addresses", [])
+
+    Enum.all?(required, &Map.has_key?(args, &1)) and
+      Enum.all?(Map.keys(args), &(&1 in allowed)) and
+      is_binary(hostname) and
+      String.match?(
+        hostname,
+        ~r/\A(?=.{1,253}\z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\z/
+      ) and
+      args["purpose"] in ~w(site admin api media) and
+      is_binary(binding) and String.match?(binding, ~r/\A[0-9a-f-]{36}\z/) and
+      is_list(addresses) and (action == "domain_release" or addresses != []) and
+      Enum.all?(addresses, fn value ->
+        is_binary(value) and match?({:ok, _}, :inet.parse_address(String.to_charlist(value)))
+      end)
+  end
+
+  defp valid_args?(_, _), do: false
 
   defp fingerprint(command) do
     command
