@@ -14,6 +14,7 @@ defmodule DelivestNode.Channel do
     Managed,
     Metrics,
     Registry,
+    RestartGuard,
     Update
   }
 
@@ -155,6 +156,9 @@ defmodule DelivestNode.Channel do
                   send(channel, {:domain_progress, id, stage})
                 end)
 
+              "start" ->
+                RestartGuard.start(instance)
+
               "diagnostics" ->
                 Backup.diagnostics(instance)
 
@@ -199,10 +203,11 @@ defmodule DelivestNode.Channel do
       {:noreply, socket}
     else
       previous = socket.assigns.previous_cpu
+      guard_enabled? = socket.assigns.busy == nil
 
       task =
         Task.Supervisor.async_nolink(DelivestNode.TaskSupervisor, fn ->
-          collect_heartbeat(previous)
+          collect_heartbeat(previous, guard_enabled?)
         end)
 
       {:noreply, assign(socket, heartbeat_task: task, heartbeat_timer: nil)}
@@ -287,7 +292,7 @@ defmodule DelivestNode.Channel do
   def handle_topic_close(topic, _reason, socket),
     do: rejoin(assign(socket, connected: false, pending: []), topic, %{"protocol_version" => 1})
 
-  defp collect_heartbeat(previous_cpu) do
+  defp collect_heartbeat(previous_cpu, guard_enabled?) do
     {metrics, current_cpu} = Metrics.collect(previous_cpu)
 
     instances =
@@ -303,7 +308,8 @@ defmodule DelivestNode.Channel do
           "instance_id" => instance["instance_id"],
           "placement_revision" => instance["placement_revision"],
           "status" => observed,
-          "release_version" => installed_version(instance)
+          "release_version" => installed_version(instance),
+          "restart_guard" => if(guard_enabled?, do: RestartGuard.observe(instance), else: [])
         }
       end)
 
