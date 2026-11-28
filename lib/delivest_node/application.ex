@@ -5,6 +5,7 @@ defmodule DelivestNode.Application do
     children = [
       {DelivestNode.Registry, []},
       {Task.Supervisor, name: DelivestNode.TaskSupervisor},
+      {Task, &DelivestNode.Backup.recover_interrupted/0},
       {DelivestNode.Connection, []}
     ]
 

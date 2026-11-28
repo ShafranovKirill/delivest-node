@@ -4,3 +4,5 @@
 /cover/
 *.tar.gz
 *.sha256
+__pycache__/
+*.pyc
