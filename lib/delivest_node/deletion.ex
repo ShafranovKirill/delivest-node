@@ -39,6 +39,7 @@ defmodule DelivestNode.Deletion do
          :ok <- remove_project(instance, tombstone, progress),
          :ok <- Registry.remove(id, registry),
          {:ok, _} <- File.rm_rf(instance["project_dir"]),
+         :ok <- remove_staging(id),
          :ok <- Store.write(tombstone_path(id), %{tombstone | "stage" => "done"}) do
       {:ok, %{"deleted" => true, "instance_id" => id}}
     else
@@ -97,17 +98,43 @@ defmodule DelivestNode.Deletion do
     progress.("removing_project")
     compose = hd(instance["compose_files"])
 
-    result =
-      if File.regular?(compose),
-        do: Compose.delete_project(instance),
-        else: :ok
-
-    with :ok <- result,
+    with {:ok, %{"count" => 0}} <- Domains.owned_routes(instance),
+         :ok <- maybe_delete_compose(instance, compose, tombstone["volumes"]),
          true <- Compose.volumes_absent?(instance, tombstone["volumes"]) do
       :ok
     else
       _ -> {:error, :project_removal_incomplete}
     end
+  end
+
+  defp maybe_delete_compose(instance, compose, volumes) do
+    if File.regular?(compose) do
+      with :ok <- Compose.delete_replay_preflight(instance, volumes),
+           :ok <- Compose.delete_project(instance) do
+        :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  defp remove_staging(instance_id) do
+    Path.wildcard(Path.join([Config.state_dir(), "backups", "*", "checkpoint.json"]))
+    |> Enum.reduce_while(:ok, fn path, _ ->
+      case Store.read(path, nil) do
+        {:ok, %{"instance_id" => ^instance_id}} ->
+          case File.rm_rf(Path.dirname(path)) do
+            {:ok, _} -> {:cont, :ok}
+            _ -> {:halt, {:error, :staging_cleanup_failed}}
+          end
+
+        {:ok, _} ->
+          {:cont, :ok}
+
+        _ ->
+          {:halt, {:error, :staging_registry_unreadable}}
+      end
+    end)
   end
 
   defp exact_project?(instance) do

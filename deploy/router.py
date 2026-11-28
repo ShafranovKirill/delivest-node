@@ -224,7 +224,7 @@ def owned_routes(req):
         fcntl.flock(lock, fcntl.LOCK_EX)
         registry = json.loads(REGISTRY.read_text())
         instance = registry.get(instance_id)
-        if not isinstance(instance, dict) or instance.get("placement_revision") != revision:
+        if instance is not None and (not isinstance(instance, dict) or instance.get("placement_revision") != revision):
             raise RuntimeError("stale or unknown placement")
         states = {}
         for state_file in STATE.glob("*.json"):

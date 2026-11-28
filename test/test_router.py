@@ -82,6 +82,10 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(router.handle(query), {"count": 0})
         with self.assertRaisesRegex(RuntimeError, "stale or unknown"):
             router.handle(dict(query, placement_revision=2))
+        registry = json.loads(router.REGISTRY.read_text())
+        del registry[INSTANCE_A]
+        router.REGISTRY.write_text(json.dumps(registry))
+        self.assertEqual(router.handle(query), {"count": 0})
         orphan = router.SITES / "orphan.conf"
         orphan.write_text("server {}")
         with self.assertRaisesRegex(RuntimeError, "unowned route"):

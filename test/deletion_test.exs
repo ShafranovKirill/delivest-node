@@ -21,6 +21,22 @@ defmodule DelivestNode.DeletionTest do
           send(self(), :project_down)
           {"", 0}
 
+        Enum.take(args, 2) == ["volume", "ls"] ->
+          if Process.get(:volume_ls_failed) do
+            {"Docker unavailable", 1}
+          else
+            names =
+              if Process.get(:project_down),
+                do: [],
+                else:
+                  Enum.map(
+                    ~w(postgres_prod_data s3_data public_site_state instance_backups),
+                    &(Process.get(:project_name) <> "_" <> &1)
+                  )
+
+            {Enum.join(names, "\n"), 0}
+          end
+
         Enum.take(args, 2) == ["volume", "inspect"] ->
           if Process.get(:project_down) do
             {"missing", 1}
@@ -87,6 +103,7 @@ defmodule DelivestNode.DeletionTest do
 
     Process.put(:project_down, false)
     Process.put(:route_count, 0)
+    Process.put(:volume_ls_failed, false)
 
     on_exit(fn ->
       Application.put_env(:delivest_node, :state_dir, old_state)
@@ -139,7 +156,29 @@ defmodule DelivestNode.DeletionTest do
     assert File.dir?(context.instance["project_dir"])
   end
 
+  test "Docker volume listing failure never confirms deletion", context do
+    Process.put(:volume_ls_failed, true)
+
+    assert {:error, _} =
+             Deletion.run(context.instance, @operation, fn _ -> :ok end, context.registry)
+
+    refute_received :project_down
+    assert File.dir?(context.instance["project_dir"])
+  end
+
   test "deletes one exact project and replays from its tombstone", context do
+    target_backup = Path.join([context.root, "backups", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"])
+    neighbor_backup = Path.join([context.root, "backups", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"])
+    :ok = Store.write(Path.join(target_backup, "checkpoint.json"), %{"instance_id" => @id})
+
+    :ok =
+      Store.write(Path.join(neighbor_backup, "checkpoint.json"), %{
+        "instance_id" => "22222222-2222-4222-8222-222222222222"
+      })
+
+    File.write!(Path.join(target_backup, "snapshot.tar.gz"), "private data")
+    File.write!(Path.join(neighbor_backup, "snapshot.tar.gz"), "neighbor data")
+
     command = %{
       "protocol_version" => 1,
       "operation_id" => @operation,
@@ -157,6 +196,8 @@ defmodule DelivestNode.DeletionTest do
 
     assert_received :project_down
     refute File.exists?(context.instance["project_dir"])
+    refute File.exists?(target_backup)
+    assert File.read!(Path.join(neighbor_backup, "snapshot.tar.gz")) == "neighbor data"
     assert :error = Registry.get(@id, context.registry)
     assert Deletion.completed?(context.instance, @operation)
 

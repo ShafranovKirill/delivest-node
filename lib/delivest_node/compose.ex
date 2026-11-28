@@ -98,16 +98,37 @@ defmodule DelivestNode.Compose do
     end
   end
 
+  def delete_replay_preflight(instance, expected_volumes) do
+    with {:ok, config} <- configuration(instance),
+         {:ok, %{"status" => "stopped"}} <- status(instance),
+         {:ok, ^expected_volumes} <- owned_volumes(instance, config),
+         {:ok, existing} <- listed_volumes(),
+         :ok <- validate_volume_labels(instance, Enum.filter(expected_volumes, &(&1 in existing))) do
+      :ok
+    else
+      _ -> {:error, :replay_preflight_failed}
+    end
+  end
+
   def volumes_absent?(instance, volumes) do
+    expected = Enum.map(@volumes, &(instance["project_name"] <> "_" <> &1))
+
+    case listed_volumes() do
+      {:ok, existing} ->
+        Enum.sort(volumes) == Enum.sort(expected) and Enum.all?(volumes, &(&1 not in existing))
+
+      _ ->
+        false
+    end
+  end
+
+  defp listed_volumes do
     runner = Config.get(:runner, DelivestNode.Shell)
 
-    Enum.all?(volumes, fn name ->
-      name in Enum.map(@volumes, &(instance["project_name"] <> "_" <> &1)) and
-        match?(
-          {_, status} when status != 0,
-          runner.cmd("docker", ["volume", "inspect", name], [])
-        )
-    end)
+    case runner.cmd("docker", ["volume", "ls", "--format", "{{.Name}}"], []) do
+      {output, 0} -> {:ok, String.split(output, "\n", trim: true)}
+      _ -> {:error, :docker_unavailable}
+    end
   end
 
   defp owned_volumes(instance, %{"volumes" => volumes}) when is_map(volumes) do
@@ -129,7 +150,9 @@ defmodule DelivestNode.Compose do
   defp validate_volume_labels(instance, volumes) do
     runner = Config.get(:runner, DelivestNode.Shell)
 
-    Enum.zip(@volumes, volumes)
+    Enum.map(volumes, fn name ->
+      {String.replace_prefix(name, instance["project_name"] <> "_", ""), name}
+    end)
     |> Enum.reduce_while(:ok, fn {key, name}, _ ->
       case runner.cmd("docker", ["volume", "inspect", name], []) do
         {output, 0} ->
