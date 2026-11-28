@@ -209,9 +209,44 @@ def same_target_owner(state, req, port):
             state.get("gateway_port") == port and state.get("state") == "active")
 
 
+def owned_routes(req):
+    if set(req) != {"action", "instance_id", "placement_revision"}:
+        raise ValueError("invalid ownership query")
+    instance_id = req["instance_id"]
+    revision = req["placement_revision"]
+    if not isinstance(instance_id, str) or not UUID_RE.fullmatch(instance_id):
+        raise ValueError("invalid instance")
+    if type(revision) is not int or revision < 1:
+        raise ValueError("invalid placement revision")
+    for directory in (SITES, STATE, LOCK.parent):
+        directory.mkdir(parents=True, exist_ok=True)
+    with LOCK.open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        registry = json.loads(REGISTRY.read_text())
+        instance = registry.get(instance_id)
+        if not isinstance(instance, dict) or instance.get("placement_revision") != revision:
+            raise RuntimeError("stale or unknown placement")
+        states = {}
+        for state_file in STATE.glob("*.json"):
+            if state_file.name == "renewal-status.json":
+                continue
+            record = read_state(state_file)
+            if not isinstance(record, dict):
+                raise RuntimeError("invalid route state")
+            states[state_file.stem] = record
+        for site in SITES.glob("*.conf"):
+            if site.stem not in states:
+                raise RuntimeError("unowned route file exists")
+        return {"count": sum(record.get("instance_id") == instance_id and
+                             record.get("placement_revision") == revision
+                             for record in states.values())}
+
+
 def handle(req):
     if req == {"action": "health"}:
         return {"ready": True}
+    if isinstance(req, dict) and req.get("action") == "owned_routes":
+        return owned_routes(req)
     hostname, binding = validate(req)
     site, state_file = paths(hostname)
     for directory in (SITES, WEBROOT, STATE, LOCK.parent):

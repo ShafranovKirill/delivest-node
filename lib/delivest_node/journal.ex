@@ -1,7 +1,7 @@
 defmodule DelivestNode.Journal do
-  alias DelivestNode.{Backup, Compose, Config, Domains, Managed, PublicSite, Store}
+  alias DelivestNode.{Backup, Compose, Config, Deletion, Domains, Managed, PublicSite, Store}
 
-  @actions ~w(status start stop diagnostics backup domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup)
+  @actions ~w(status start stop diagnostics backup domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup instance_delete)
 
   def claim(command, node_id, registry \\ DelivestNode.Registry) do
     with {:ok, id, instance, action} <- validate(command, node_id, registry) do
@@ -91,6 +91,7 @@ defmodule DelivestNode.Journal do
 
   defp command_target("instance_create", id, revision, args, registry) do
     with {:ok, instance} <- Managed.target(id, revision, args, registry),
+         false <- Deletion.tombstoned?(id),
          true <- Managed.stage(instance) != "cleaned" do
       {:ok, instance}
     else
@@ -101,8 +102,12 @@ defmodule DelivestNode.Journal do
   defp command_target("instance_cleanup", id, revision, args, registry),
     do: Managed.cleanup_target(id, revision, args, registry)
 
+  defp command_target("instance_delete", id, revision, args, registry),
+    do: Deletion.target(id, revision, args, registry)
+
   defp command_target(_action, id, revision, _args, registry) do
     with {:ok, instance} <- DelivestNode.Registry.get(id, registry),
+         false <- Deletion.tombstoned?(id),
          true <- instance["placement_revision"] == revision do
       {:ok, instance}
     else
@@ -193,6 +198,19 @@ defmodule DelivestNode.Journal do
     end
   end
 
+  defp reconcile(path, "instance_delete", instance, _args) do
+    with {:ok, %{"operation_id" => id}} <- Store.read(path, nil) do
+      if Deletion.completed?(instance, id) do
+        result = %{"deleted" => true, "instance_id" => instance["instance_id"]}
+        with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+      else
+        {:new, path, instance}
+      end
+    else
+      _ -> {:unknown, %{"reason" => "deletion journal is incomplete"}}
+    end
+  end
+
   defp reconcile(path, "domain_prepare", instance, args) do
     case Domains.inspect(instance, args) do
       {:ok, %{"verified" => true} = result} ->
@@ -274,6 +292,9 @@ defmodule DelivestNode.Journal do
       String.match?(args["token"], ~r/\A[A-Za-z0-9_.~-]+\z/) and
       Backup.valid_upload_url?(args["upload_url"], args["backup_id"])
   end
+
+  defp valid_args?("instance_delete", %{"confirm_instance_id" => id} = args),
+    do: map_size(args) == 1 and valid_uuid?(id)
 
   defp valid_args?("instance_create", args), do: Managed.valid_args?(args)
 

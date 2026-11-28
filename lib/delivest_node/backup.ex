@@ -203,6 +203,7 @@ defmodule DelivestNode.Backup do
            true <- checkpoint["before_state"] == "running",
            {:ok, instance} <- DelivestNode.Registry.get(id),
            true <- checkpoint["placement_revision"] == instance["placement_revision"],
+           false <- DelivestNode.Deletion.tombstoned?(id),
            {:ok, _} <- Compose.run_action(instance, "start") do
         backup_id = Path.basename(Path.dirname(path))
         _ = checkpoint(backup_id, instance, checkpoint["operation_id"], "running", "restarted")

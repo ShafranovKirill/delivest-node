@@ -65,7 +65,8 @@ defmodule DelivestNode.Domains do
   def run_action(instance, "domain_rollback", args, progress) do
     with {:ok, snapshot} <- existing_snapshot(instance, args),
          {:ok, %{"primary_url" => primary}} <- PublicSite.current(instance),
-         true <- primary in ["https://" <> args["previous_hostname"], "https://" <> args["hostname"]],
+         true <-
+           primary in ["https://" <> args["previous_hostname"], "https://" <> args["hostname"]],
          :ok <- announce(progress, "restoring_previous_site"),
          :ok <- restore_switch(instance, args, snapshot),
          :ok <- verify_activated(instance, args["previous_hostname"]) do
@@ -189,6 +190,16 @@ defmodule DelivestNode.Domains do
   end
 
   def inspect(instance, args), do: router("inspect", instance, args)
+
+  def owned_routes(instance) do
+    adapter = Config.get(:router_adapter, __MODULE__)
+
+    adapter.request(%{
+      "action" => "owned_routes",
+      "instance_id" => instance["instance_id"],
+      "placement_revision" => instance["placement_revision"]
+    })
+  end
 
   def check_dns(hostname, expected) when is_binary(hostname) and is_list(expected) do
     resolver = Config.get(:dns_resolver, __MODULE__)

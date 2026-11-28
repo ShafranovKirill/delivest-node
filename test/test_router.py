@@ -71,6 +71,22 @@ class RouterTest(unittest.TestCase):
         self.assertFalse(first_site.exists())
         self.assertTrue(second_site.exists())
 
+    def test_ownership_query_counts_only_selected_placement_and_rejects_orphans(self):
+        first = self.request()
+        second = self.request(hostname="second.example.org", instance=INSTANCE_B, binding=BINDING_B)
+        router.handle(first)
+        router.handle(second)
+        query = {"action": "owned_routes", "instance_id": INSTANCE_A, "placement_revision": 1}
+        self.assertEqual(router.handle(query), {"count": 1})
+        router.handle(self.request("release"))
+        self.assertEqual(router.handle(query), {"count": 0})
+        with self.assertRaisesRegex(RuntimeError, "stale or unknown"):
+            router.handle(dict(query, placement_revision=2))
+        orphan = router.SITES / "orphan.conf"
+        orphan.write_text("server {}")
+        with self.assertRaisesRegex(RuntimeError, "unowned route"):
+            router.handle(query)
+
     def test_retry_does_not_renew_or_duplicate_active_route(self):
         request = self.request()
         router.handle(request)

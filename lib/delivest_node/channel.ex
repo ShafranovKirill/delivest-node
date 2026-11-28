@@ -6,6 +6,7 @@ defmodule DelivestNode.Channel do
   alias DelivestNode.{
     Compose,
     Backup,
+    Deletion,
     Config,
     Domains,
     Infrastructure,
@@ -135,6 +136,11 @@ defmodule DelivestNode.Channel do
 
               "backup" ->
                 Backup.run(instance, payload["args"], id, fn stage ->
+                  send(channel, {:domain_progress, id, stage})
+                end)
+
+              "instance_delete" ->
+                Deletion.run(instance, id, fn stage ->
                   send(channel, {:domain_progress, id, stage})
                 end)
 
