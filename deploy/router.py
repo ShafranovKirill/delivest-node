@@ -203,6 +203,12 @@ def probe_redirect(hostname, target):
         raise RuntimeError("HTTPS redirect check failed")
 
 
+def same_target_owner(state, req, port):
+    return (state.get("instance_id") == req["instance_id"] and
+            state.get("placement_revision") == req["placement_revision"] and
+            state.get("gateway_port") == port and state.get("state") == "active")
+
+
 def handle(req):
     if req == {"action": "health"}:
         return {"ready": True}
@@ -226,14 +232,22 @@ def handle(req):
             raise RuntimeError("hostname belongs to another binding")
         if current and (current.get("instance_id") != req["instance_id"] or current.get("placement_revision") != req["placement_revision"]):
             raise RuntimeError("hostname belongs to another placement")
+        if current and current.get("gateway_port") != port:
+            raise RuntimeError("gateway port changed for binding")
         if req["action"] == "inspect":
             if current and current.get("state") == "active":
                 expiry = certificate(hostname)
                 probe(hostname, binding)
                 return {"hostname": hostname, "binding_id": binding, "certificate_expires_at": expiry, "verified": True, "state": "active"}
             if current and current.get("state") == "redirect":
-                return {"hostname": hostname, "binding_id": binding, "verified": True,
-                        "state": "redirect", "target_hostname": current["target_hostname"]}
+                target = current["target_hostname"]
+                target_state = read_state(paths(target)[1])
+                if not target_state or not same_target_owner(target_state, req, port):
+                    raise RuntimeError("redirect target is not active on this installation")
+                expiry = certificate(hostname)
+                probe_redirect(hostname, target)
+                return {"hostname": hostname, "binding_id": binding, "certificate_expires_at": expiry,
+                        "verified": True, "state": "redirect", "target_hostname": target}
             return {"verified": False, "state": "preparing" if current else "absent"}
         if req["action"] in ("redirect", "restore"):
             if not current or current.get("state") not in ("active", "redirect"):
@@ -242,21 +256,28 @@ def handle(req):
             if req["action"] == "redirect":
                 target = req["target_hostname"]
                 target_state = read_state(paths(target)[1])
-                if not target_state or target_state.get("instance_id") != req["instance_id"] or target_state.get("state") != "active":
+                if not target_state or not same_target_owner(target_state, req, port):
                     raise RuntimeError("redirect target is not active on this installation")
                 if current.get("state") == "redirect" and current.get("target_hostname") == target:
+                    probe_redirect(hostname, target)
                     return {"redirect": True, "hostname": hostname, "target_hostname": target}
+                previous_content = site.read_text()
                 apply(site, redirect_config(hostname, target))
                 try:
                     probe_redirect(hostname, target)
                 except Exception:
-                    apply(site, nginx_config(hostname, binding, port, True))
+                    apply(site, previous_content)
                     raise
                 updated = dict(current, state="redirect", target_hostname=target)
                 write_atomic(state_file, json.dumps(updated))
                 return {"redirect": True, "hostname": hostname, "target_hostname": target}
+            previous_content = site.read_text()
             apply(site, nginx_config(hostname, binding, port, True))
-            probe(hostname, binding)
+            try:
+                probe(hostname, binding)
+            except Exception:
+                apply(site, previous_content)
+                raise
             updated = dict(current, state="active")
             updated.pop("target_hostname", None)
             write_atomic(state_file, json.dumps(updated))

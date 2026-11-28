@@ -51,6 +51,8 @@ class RouterTest(unittest.TestCase):
         self.cert_patch.start()
         self.probe_patch = patch.object(router, "probe", return_value=None)
         self.probe_patch.start()
+        self.redirect_probe_patch = patch.object(router, "probe_redirect", return_value=None)
+        self.redirect_probe = self.redirect_probe_patch.start()
 
     def request(self, action="prepare", hostname="first.example.org", instance=INSTANCE_A, binding=BINDING_A):
         return {"action": action, "hostname": hostname, "instance_id": instance,
@@ -124,6 +126,39 @@ class RouterTest(unittest.TestCase):
         second_site, _ = router.paths(second["hostname"])
         self.assertTrue(first_site.exists())
         self.assertFalse(second_site.exists())
+
+    def test_redirect_inspect_checks_certificate_target_and_https(self):
+        old = self.request()
+        new = self.request(hostname="new.example.org", binding=BINDING_B)
+        router.handle(old)
+        router.handle(new)
+        router.handle(dict(self.request("redirect"), target_hostname=new["hostname"]))
+        self.redirect_probe.reset_mock()
+        self.assertTrue(router.handle(self.request("inspect"))["verified"])
+        self.redirect_probe.assert_called_once_with(old["hostname"], new["hostname"])
+        with patch.object(router, "probe_redirect", side_effect=RuntimeError("redirect failed")):
+            with self.assertRaisesRegex(RuntimeError, "redirect failed"):
+                router.handle(self.request("inspect"))
+        _, target_state = router.paths(new["hostname"])
+        changed = json.loads(target_state.read_text())
+        changed["placement_revision"] = 2
+        target_state.write_text(json.dumps(changed))
+        with self.assertRaisesRegex(RuntimeError, "redirect target"):
+            router.handle(self.request("inspect"))
+
+    def test_restore_probe_failure_keeps_exact_previous_redirect_and_state(self):
+        old = self.request()
+        new = self.request(hostname="new.example.org", binding=BINDING_B)
+        router.handle(old)
+        router.handle(new)
+        router.handle(dict(self.request("redirect"), target_hostname=new["hostname"]))
+        site, state_file = router.paths(old["hostname"])
+        before_site, before_state = site.read_bytes(), state_file.read_bytes()
+        with patch.object(router, "probe", side_effect=RuntimeError("restore probe failed")):
+            with self.assertRaisesRegex(RuntimeError, "restore probe failed"):
+                router.handle(self.request("restore"))
+        self.assertEqual(site.read_bytes(), before_site)
+        self.assertEqual(state_file.read_bytes(), before_state)
 
     def test_mismatched_placement_cannot_release(self):
         router.handle(self.request())

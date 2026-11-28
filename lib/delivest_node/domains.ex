@@ -64,6 +64,8 @@ defmodule DelivestNode.Domains do
 
   def run_action(instance, "domain_rollback", args, progress) do
     with {:ok, snapshot} <- existing_snapshot(instance, args),
+         {:ok, %{"primary_url" => primary}} <- PublicSite.current(instance),
+         true <- primary in ["https://" <> args["previous_hostname"], "https://" <> args["hostname"]],
          :ok <- announce(progress, "restoring_previous_site"),
          :ok <- restore_switch(instance, args, snapshot),
          :ok <- verify_activated(instance, args["previous_hostname"]) do
