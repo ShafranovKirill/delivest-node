@@ -114,7 +114,7 @@ services:
 volumes:
   postgres_prod_data:
 """)
-    (directory / ".env").write_text("SECRET_KEY_BASE=synthetic-test-only\nDB_NAME=drill\nDB_USER=postgres\n")
+    (directory / ".env").write_text("SECRET_KEY_BASE=synthetic-test-only\nDB_NAME=drill\nDB_USER=postgres\nGATEWAY_PORT=18080\n")
     (directory / "release/release-manifest.json").write_text('{"version":"1.25.0"}\n')
     (directory / "release/.package-sha256").write_text("a" * 64 + "\n")
     (directory / "reservation.json").write_text(json.dumps(
@@ -133,6 +133,7 @@ def drill(directory):
     volumes = {}
     sibling_volumes = {}
     recovered = {}
+    staged_transfer = {}
     compose = []
     began = time.monotonic()
     try:
@@ -202,6 +203,28 @@ def drill(directory):
             "archive_integrity", "postgres_boot", "application_schema", "media_files"
         ]
 
+        transfer = ROOT / "priv/stage-placement-transfer.py"
+        command = [
+            "python3", str(transfer), str(archive), "--sha256", saved["sha256"],
+            "--instance-id", instance_id, "--revision", "2", "--gateway-port", "18082",
+            "--operation-id", str(uuid.uuid4()), "--state-dir", str(directory / "target-state"),
+        ]
+        staged = json.loads(subprocess.check_output(command, text=True))
+        registration = staged["registration"]
+        staged_transfer = {
+            key: registration["project_name"] + "_" + key for key in restore.VOLUMES
+        }
+        assert registration["instance_id"] == instance_id
+        assert registration["placement_revision"] == 2
+        assert registration["gateway_port"] == 18082
+        assert "GATEWAY_PORT=18082" in Path(registration["env_file"]).read_text()
+        assert staged["status"] == "stopped"
+        assert not docker("ps", "--all", "--quiet", "--filter",
+                          "label=com.docker.compose.project=" + registration["project_name"])
+        repeated = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        assert repeated.returncode == 1
+        assert all(docker("volume", "inspect", name) for name in staged_transfer.values())
+
         recovery_started = time.monotonic()
         result = restore.restore(archive, saved["sha256"], directory / "target")
         recovered = result["volumes"]
@@ -226,7 +249,7 @@ def drill(directory):
         assert sql(sibling, "select id from orders") == "7"
         print(json.dumps({"verified_order": 42, "media_verified": True, "neighbor_available": True,
                           "source_removed_before_restore": True, "wrong_checksum_rejected": True,
-                          "online_postgres_dump_restored": True,
+                          "online_postgres_dump_restored": True, "transfer_staged": True,
                           "capture_seconds": capture_seconds,
                           "recovery_seconds": round(time.monotonic() - recovery_started, 2),
                           "elapsed_seconds": round(time.monotonic() - began, 2)}))
@@ -241,7 +264,7 @@ def drill(directory):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         for name in [source, sibling, target, source + "-s3", target + "-s3"]:
             remove_container(name)
-        for existing in [volumes, sibling_volumes, recovered]:
+        for existing in [volumes, sibling_volumes, recovered, staged_transfer]:
             if existing:
                 docker("volume", "rm", *existing.values(), check=False)
 

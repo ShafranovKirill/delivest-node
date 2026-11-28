@@ -7,15 +7,15 @@ Build with Elixir 1.17 or newer and Erlang/OTP compatible with the build host:
 ```sh
 mix deps.get
 mix test
-scripts/build-release.sh 0.2.0
+scripts/build-release.sh 0.3.0
 ```
 
 The archive and SHA-256 file are written to `dist/`. CI builds the deployable Linux archive on Ubuntu 24.04 amd64; an archive built locally on another distribution is only a packaging smoke check and does not establish target-host ABI compatibility. The installer is `deploy/install-node.sh` and is also included in the archive. The caller pins the installer's SHA-256 as well as the archive's SHA-256, downloads the installer over HTTPS, verifies it, and runs it as root. The one-time token is sent on standard input, never in command arguments:
 
 ```sh
 deploy/install-node.sh --node-id <UUID> \
-  --archive-url https://artifacts.example/delivest-node-0.2.0-linux-amd64.tar.gz \
-  --archive-sha256 <64-hex-digest> --version 0.2.0 \
+  --archive-url https://artifacts.example/delivest-node-0.3.0-linux-amd64.tar.gz \
+  --archive-sha256 <64-hex-digest> --version 0.3.0 \
   --bastion-url https://bastion.example --cert-email ops@example.org
 ```
 
@@ -61,3 +61,11 @@ python3 priv/restore-instance.py /secure/snapshot.tar.gz \
 The command verifies the archive and stages four fresh Docker volumes named in `recovery.json`. It assigns a new local recovery project name and retains the source franchise ID, placement revision, release and recovery point in the report. The staged project files include the original secrets. Restrict the directory to the operator. Containers, workers and traffic routing require a separate activation step. For a release installation, the recovery helper is in the `priv` directory of the versioned `delivest_node` application under `lib/`.
 
 Run `python3 scripts/test-managed-recovery.py` with Docker and AWS CLI to rehearse PostgreSQL and SeaweedFS restoration into fresh volumes after loss of the source project. The drill uses synthetic data, a separate neighboring PostgreSQL and loopback-only S3 ports. It verifies a database row and its linked object bytes and rejects the wrong archive checksum.
+
+## Managed operations
+
+Bastion pins the release archive and its SHA-256 for each update. The deployment archive must carry a passed compatibility declaration for the exact installed predecessor. Node keeps update checkpoints in the project directory and returns an unknown outcome if migration completion cannot be verified.
+
+For placement transfer, use `priv/stage-placement-transfer.py` on the target host with the IDs, revision, port and checksum issued by Bastion. Run it under the Node service user. Register its output with the local Node release RPC, then use `DelivestNode.Transfer.prepare_base64/1` with Bastion's prepared route request after the source has been fenced and DNS points to the target.
+
+`priv/verify-recovery-ssh.py` can run as a forced SSH command on a separate verifier host. It accepts `verify <sha256> <instance-id>` and an archive on standard input. The host needs Docker and the pinned PostgreSQL helper image. Verification runs without application services or a network and prints one JSON result.

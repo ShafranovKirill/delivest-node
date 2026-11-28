@@ -28,6 +28,9 @@ with tempfile.TemporaryDirectory() as directory, tarfile.open(archive, "r:gz") a
         "deploy/delivest-node-renew.service",
         "deploy/delivest-node-renew.timer",
         "README.md",
+        f"lib/delivest_node-{version}/priv/stage-placement-transfer.py",
+        f"lib/delivest_node-{version}/priv/verify-recovery-drill.py",
+        f"lib/delivest_node-{version}/priv/verify-recovery-ssh.py",
         f"releases/{version}",
     ]
     if any(not (release / path).exists() for path in required):

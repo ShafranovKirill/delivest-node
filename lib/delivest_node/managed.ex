@@ -398,7 +398,7 @@ defmodule DelivestNode.Managed do
        else: {:error, %{"reason" => "public site, API, or media readiness failed"}}
   end
 
-  defp check_storage(instance) do
+  def check_storage(instance) do
     with {:ok, output} <- Compose.rpc(instance, "Delivest.Release.check_managed_storage()"),
          {:ok, checks} <- parse_rpc_json(output),
          true <-
