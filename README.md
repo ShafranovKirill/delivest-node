@@ -1,6 +1,6 @@
 # Delivest Node
 
-One host service connects to Bastion and controls registered Delivest Compose projects. Version 0.2.0 adds host installation and per-address HTTPS routing for registered projects. Creating a new franchise is a later stage.
+One host service connects to Bastion and controls registered Delivest Compose projects. It provisions franchises from pinned release packages, manages routes and HTTPS, and takes full snapshots of managed installations.
 
 Build with Elixir 1.17 or newer and Erlang/OTP compatible with the build host:
 
@@ -46,3 +46,18 @@ The initial registration request is `POST /node/register` with a one-time token 
 When Bastion rotates the node credential, place the new `node_id` and `credential` in a JSON file accessible to the service user with mode `0600`, then run `bin/replace-credential replacement.json` on the host. Node verifies the unchanged ID, stores the replacement credential, and reconnects with it. Bastion invalidates the old credential when issuing the replacement.
 
 Stage 2 local checks: `mix test`, `python3 -m unittest discover -s test -p 'test_*.py'`, `bash -n deploy/install-node.sh`, and `scripts/build-release.sh 0.2.0`. The clean-server SSH install, reboot reconnection, real REG.RU zone, public DNS propagation and Let's Encrypt issuance require an isolated test server and zone; these acceptance checks have not been run locally.
+
+## Managed snapshots and recovery
+
+A full snapshot quiesces only its target Compose project and includes PostgreSQL, SeaweedFS, public site state, the instance backup volume and the pinned deployment configuration. Node returns a previously running project to service before uploading. Bastion encrypts the archive and stores it outside the node.
+
+For an isolated recovery, fetch the decrypted snapshot and its recorded plaintext SHA-256 through Bastion. On a Docker host with the pinned PostgreSQL helper image available, run:
+
+```sh
+python3 priv/restore-instance.py /secure/snapshot.tar.gz \
+  --sha256 <recorded-plaintext-sha256> --output /secure/new-recovery-directory
+```
+
+The command verifies the archive and stages four fresh Docker volumes named in `recovery.json`. It assigns a new local recovery project name and retains the source franchise ID, placement revision, release and recovery point in the report. The staged project files include the original secrets. Restrict the directory to the operator. Containers, workers and traffic routing require a separate activation step. For a release installation, the recovery helper is in the `priv` directory of the versioned `delivest_node` application under `lib/`.
+
+Run `python3 scripts/test-managed-recovery.py` with Docker and AWS CLI to rehearse PostgreSQL and SeaweedFS restoration into fresh volumes after loss of the source project. The drill uses synthetic data, a separate neighboring PostgreSQL and loopback-only S3 ports. It verifies a database row and its linked object bytes and rejects the wrong archive checksum.
