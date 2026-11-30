@@ -11,14 +11,18 @@ Group=delivest-node
 SupplementaryGroups=docker
 WorkingDirectory=/opt/delivest-node
 Environment=DELIVEST_NODE_STATE_DIR=/var/lib/delivest-node
+Environment=TMPDIR=/var/lib/delivest-node/tmp
 EnvironmentFile=/etc/delivest-node/environment
 ExecStart=/opt/delivest-node/bin/delivest_node start
 Restart=always
 RestartSec=5
 StateDirectory=delivest-node
 StateDirectoryMode=0700
+RuntimeDirectory=delivest-node
+RuntimeDirectoryMode=0750
 NoNewPrivileges=true
 ProtectSystem=strict
+PrivateTmp=true
 ReadWritePaths=/var/lib/delivest-node /srv/delivest
 
 [Install]
