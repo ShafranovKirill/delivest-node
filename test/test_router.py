@@ -32,6 +32,11 @@ class RouterTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        nginx_config = self.root / "nginx.conf"
+        nginx_config.write_text("pid /run/nginx.pid;\nevents {}\nhttp {}\n")
+        config_patcher = patch.object(router, "NGINX_CONFIG", nginx_config)
+        config_patcher.start()
+        self.addCleanup(config_patcher.stop)
         for name, path in {
             "SITES": self.root / "sites",
             "STATE": self.root / "state",
@@ -299,6 +304,13 @@ class RouterTest(unittest.TestCase):
             _, state_file = router.paths("first.example.org")
             self.assertEqual(json.loads(state_file.read_text())["state"], "active")
 
+    def test_missing_certificate_is_issued_before_https_route(self):
+        with patch.object(router, "certificate", side_effect=[RuntimeError("certificate missing"),
+                                                                 "2027-01-01T00:00:00Z"]), \
+                patch.object(router, "certbot", return_value="") as issue:
+            self.assertTrue(router.handle(self.request())["verified"])
+            issue.assert_called_once()
+
     def test_stale_certificate_after_issuance_rolls_back_completely(self):
         self.cert_patch.stop()
         cert_root = self.root / "certs"
@@ -347,9 +359,12 @@ class RouterTest(unittest.TestCase):
     def test_config_check_and_certbot_use_temporary_directories(self):
         saved_run, saved_subprocess = router.run, router.subprocess.run
         calls = []
+        tested_configs = []
 
         def fake(*args, **kwargs):
             calls.append((args, kwargs))
+            if args[0][0] == "nginx":
+                tested_configs.append(Path(args[0][args[0].index("-c") + 1]).read_text())
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         def failing(message):
@@ -382,10 +397,21 @@ class RouterTest(unittest.TestCase):
         certbot_call = calls[0]
         self.assertEqual(nginx_call[0][0][:3], ["nginx", "-t", "-p"])
         self.assertTrue(nginx_call[1]["env"]["TMPDIR"].endswith("client_body_temp"))
-        command = certbot_call[0][0]
-        self.assertEqual(command[:3], ["certbot", "renew", "--cert-name"])
+        command = certbot_call[0]
+        self.assertEqual(command[:3], ("certbot", "renew", "--cert-name"))
         work, logs = command[command.index("--work-dir") + 1], command[command.index("--logs-dir") + 1]
         self.assertTrue(work.endswith("letsencrypt-work") and logs.endswith("letsencrypt-logs"))
+        self.assertNotIn("pid /run/nginx.pid", tested_configs[0])
+        self.assertIn("nginx.pid;", tested_configs[0])
+
+    def test_certbot_passes_flat_arguments_to_subprocess(self):
+        completed = SimpleNamespace(returncode=0, stdout="certbot 2.9.0", stderr="")
+        with patch.object(router, "run", REAL_RUN), \
+                patch.object(router.subprocess, "run", return_value=completed) as command:
+            router.certbot("--version")
+        argv = command.call_args.args[0]
+        self.assertEqual(argv[:2], ["certbot", "--version"])
+        self.assertTrue(all(isinstance(arg, str) for arg in argv))
 
     def test_probe_rejects_missing_or_wrong_binding_marker(self):
         self.probe_patch.stop()

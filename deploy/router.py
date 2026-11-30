@@ -23,11 +23,12 @@ STATE = Path(os.environ.get("DELIVEST_ROUTER_STATE", "/var/lib/delivest-node-rou
 REGISTRY = Path(os.environ.get("DELIVEST_ROUTER_REGISTRY", "/var/lib/delivest-node/instances.json"))
 LOCK = Path(os.environ.get("DELIVEST_ROUTER_LOCK", "/run/delivest-node/router.lock"))
 CERTS = Path(os.environ.get("DELIVEST_ROUTER_CERTS", "/etc/letsencrypt/live"))
+NGINX_CONFIG = Path("/etc/nginx/nginx.conf")
 EMAIL = os.environ.get("DELIVEST_CERT_EMAIL", "")
 HOST_RE = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
-# `nginx -t` writes its pid file before it validates the configuration. The units
-# keep a read-only filesystem, so the check runs under a private prefix in TMPDIR.
+# `nginx -t` writes its pid file before validating the configuration. Ubuntu's
+# config sets an absolute /run/nginx.pid, so the test uses a private copy.
 ROUTE_CHECK_TIMEOUTS = tuple(float(value) for value in os.environ.get(
     "DELIVEST_ROUTE_CHECK_TIMEOUTS", "0,2,5,10,20").split(","))
 
@@ -38,7 +39,7 @@ def private_tmp():
 
 def stale_certificate(message):
     text = (message or "").lower()
-    return "checkend" in text or "will expire" in text or "expires within one day" in text
+    return "certificate missing" in text or "checkend" in text or "will expire" in text or "expires within one day" in text
 
 
 def run(*args):
@@ -63,13 +64,20 @@ def openssl(mode, *args):
 
 
 def test_config():
-    """Validate Nginx with a writable prefix instead of the read-only defaults."""
-    with tempfile.TemporaryDirectory(prefix="nginx-test-") as prefix:
+    """Validate the live configuration with a private PID path."""
+    with tempfile.TemporaryDirectory(prefix="nginx-test-", dir=private_tmp()) as prefix:
         prefix = Path(prefix)
         (prefix / "logs").mkdir()
         (prefix / "client_body_temp").mkdir()
+        config = NGINX_CONFIG.read_text()
+        private_pid = prefix / "nginx.pid"
+        config, count = re.subn(r"(?m)^\s*pid\s+[^;]+;", f"pid {private_pid};", config)
+        if not count:
+            config = f"pid {private_pid};\n" + config
+        private_config = prefix / "nginx.conf"
+        private_config.write_text(config)
         result = subprocess.run(
-            ["nginx", "-t", "-p", str(prefix), "-c", "/etc/nginx/nginx.conf"],
+            ["nginx", "-t", "-p", str(prefix), "-c", str(private_config)],
             capture_output=True, text=True, timeout=90,
             env=dict(os.environ, TMPDIR=str(prefix / "client_body_temp")))
     if result.returncode:
@@ -83,7 +91,7 @@ def test_config():
 
 def certbot(*args):
     work, logs = private_tmp() / "letsencrypt-work", private_tmp() / "letsencrypt-logs"
-    return run(["certbot", *args, "--work-dir", str(work), "--logs-dir", str(logs)])
+    return run("certbot", *args, "--work-dir", str(work), "--logs-dir", str(logs))
 
 
 def wait_for_probe(check, timeouts=None):
@@ -194,7 +202,10 @@ def apply(path, content):
         else:
             write_atomic(path, content)
         test_config()
-        run("systemctl", "reload", "nginx")
+        try:
+            run("systemctl", "reload", "nginx")
+        except Exception as exc:
+            raise RuntimeError("nginx reload failed") from exc
     except Exception:
         if previous is None:
             path.unlink(missing_ok=True)

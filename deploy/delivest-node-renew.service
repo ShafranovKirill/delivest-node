@@ -7,10 +7,6 @@ Requires=delivest-node-router.service
 Type=oneshot
 User=root
 Environment=TMPDIR=/var/lib/delivest-node-router/tmp
-StateDirectory=delivest-node-router
-StateDirectoryMode=0750
-CacheDirectory=delivest-node-router
-CacheDirectoryMode=0750
 EnvironmentFile=/etc/delivest-node/router-environment
 ExecStart=/usr/bin/python3 /opt/delivest-node/deploy/router.py --renew
 NoNewPrivileges=true

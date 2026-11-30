@@ -88,7 +88,7 @@ PY
 normalize_release() {
   local root=$1
   python3 - "$root" <<'PY'
-import os, pathlib, stat, sys
+import os, pathlib, sys
 
 root = pathlib.Path(sys.argv[1])
 for directory, dirs, files in os.walk(root):
@@ -100,10 +100,11 @@ for directory, dirs, files in os.walk(root):
         executable = bool(path.stat().st_mode & 0o100)
         os.chmod(path, 0o750 if executable else 0o640)
 PY
+  chown -R --no-dereference root:delivest-node "$root"
   [[ -z $(find "$root" \( -type f -o -type d \) -perm /022 -print -quit) ]] ||
     die "release contains group- or world-writable paths"
-  [[ -z $(find "$root" \( -type f -o -type d \) ! -group root -print -quit) ]] ||
-    die "release contains paths owned by another group"
+  [[ -z $(find "$root" \( -type f -o -type d \) ! -user root -print -quit) ]] ||
+    die "release contains paths owned by another user"
 }
 
 # Prove the service can enter the working directory, execute the release script and
@@ -111,7 +112,7 @@ PY
 probe_release_access() {
   local dir=$1
   local app
-  app=$(find "$dir/lib" -maxdepth 2 -name delivest_node.app -print -quit)
+  app=$(find "$dir/lib" -maxdepth 3 -name delivest_node.app -print -quit)
   [[ -n $app ]] || return 1
   runuser -u delivest-node -- bash -c '
     cd "$1" && test -x bin/delivest_node && test -r "$2" && test -r "$1/releases/$3/start.boot"
@@ -119,16 +120,10 @@ probe_release_access() {
     ! runuser -u delivest-node -- test -w "$dir"
 }
 
-normalize_release "$work/unpacked/delivest_node"
-probe_release_access "$work/unpacked/delivest_node" ||
-  die "the Node service cannot read the unpacked release"
-
 # A verified archive commits this node ID before any package mutation. A retry
 # after apt or systemd interruption therefore recognizes its own Nginx.
-new_state_dir=0
 if [[ ! -d /var/lib/delivest-node ]]; then
   install -d -m 0700 -o root -g root /var/lib/delivest-node
-  new_state_dir=1
 fi
 printf '%s\n' "$node_id" > /var/lib/delivest-node/install-node-id
 chmod 0600 /var/lib/delivest-node/install-node-id
@@ -144,18 +139,15 @@ certbot_version=$(certbot --version) || die "Certbot is unavailable"
 [[ $certbot_version =~ ^certbot\ 2\.9\.[0-9]+ ]] || die "unsupported Certbot version (expected Ubuntu 2.9.x)"
 id -u delivest-node >/dev/null 2>&1 || useradd --system --home /var/lib/delivest-node --shell /usr/sbin/nologin delivest-node
 usermod -aG docker delivest-node
-if ((new_state_dir)); then
-  chown delivest-node:delivest-node /var/lib/delivest-node
-  chmod 0700 /var/lib/delivest-node
-fi
+chown delivest-node:delivest-node /var/lib/delivest-node
+chmod 0700 /var/lib/delivest-node
 if [[ ! -d /srv/delivest ]]; then
   install -d -m 0700 -o delivest-node -g delivest-node /srv/delivest
 fi
 install -d -m 0700 -o root -g root /etc/delivest-node
 # Certbot and every unit that runs it keep their temporary files here: the units use
 # a read-only filesystem, and /tmp is not part of the service namespace.
-install -d -m 0700 -o root -g root /var/lib/delivest-node/tmp
-chgrp delivest-node /var/lib/delivest-node/tmp
+install -d -m 0700 -o delivest-node -g delivest-node /var/lib/delivest-node/tmp
 install -d -m 0700 -o root -g root /etc/letsencrypt /var/lib/letsencrypt /var/log/letsencrypt
 install -d -m 0755 -o root -g root /var/log/nginx
 install -d -m 0755 -o root -g root /etc/nginx/conf.d/delivest-node
@@ -165,7 +157,15 @@ if [[ -e /etc/nginx/conf.d/delivest-node.conf ]] &&
 fi
 printf 'include /etc/nginx/conf.d/delivest-node/*.conf;\n' > /etc/nginx/conf.d/delivest-node.conf
 install -d -m 0755 -o root -g root /var/lib/delivest-node-router /var/lib/delivest-node-router/acme
+install -d -m 0700 -o root -g root /var/lib/delivest-node-router/tmp
 install -d -m 0750 -o root -g delivest-node /var/lib/delivest-node-router/state
+
+# Allow the service to traverse the staging parent while its files stay root-owned.
+chgrp delivest-node "$work" "$work/unpacked"
+chmod 0750 "$work" "$work/unpacked"
+normalize_release "$work/unpacked/delivest_node"
+probe_release_access "$work/unpacked/delivest_node" ||
+  die "the Node service cannot read the unpacked release"
 
 if [[ -e /var/lib/delivest-node/identity.json ]]; then
   python3 - "$node_id" <<'PY'

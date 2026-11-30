@@ -5,17 +5,56 @@ defmodule DelivestNode.Infrastructure do
 
   def collect do
     renewal = renewal_observation()
+    certbot = certbot_status()
 
     checks = %{
       "docker_compose" => command?("docker", ["compose", "version"]),
       "nginx" => command?("nginx", ["-v"]),
-      "certbot" => command?("certbot", ["--version"]),
+      "certbot" => elem(certbot, 0),
       "dns" => command?("dig", ["-v"]),
       "router" => router_available?(),
       "renewal" => renewal["ok"]
     }
 
-    %{"ready" => Enum.all?(Map.values(checks), & &1), "checks" => checks, "renewal" => renewal}
+    check_errors =
+      checks
+      |> Enum.reject(fn {_check, ok} -> ok end)
+      |> Map.new(fn
+        {"certbot", false} -> {"certbot", elem(certbot, 1)}
+        {"renewal", false} -> {"renewal", "Certificate renewal check failed"}
+        {"router", false} -> {"router", "Host router is unavailable"}
+        {check, false} -> {check, "Dependency check failed"}
+      end)
+
+    %{
+      "ready" => Enum.all?(Map.values(checks), & &1),
+      "checks" => checks,
+      "check_errors" => check_errors,
+      "renewal" => renewal
+    }
+  end
+
+  defp certbot_status do
+    case System.find_executable("certbot") do
+      nil ->
+        {false, "Certbot is not installed"}
+
+      _ ->
+        {output, status} = System.cmd("certbot", ["--version"], stderr_to_stdout: true)
+
+        cond do
+          status == 0 ->
+            {true, nil}
+
+          String.contains?(output, "No usable temporary directory") ->
+            {false, "Certbot cannot use a temporary directory"}
+
+          true ->
+            {false, "Certbot failed inside the Node service"}
+        end
+    end
+  rescue
+    _ -> {false, "Certbot failed inside the Node service"}
   end
 
   defp command?(command, args) do
