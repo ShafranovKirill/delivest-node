@@ -82,6 +82,47 @@ PY
 [[ -f $work/unpacked/delivest_node/deploy/router.py ]] || die "archive lacks routing helper"
 [[ -d $work/unpacked/delivest_node/releases/$version ]] || die "archive version does not match request"
 
+# Release archives are built on other hosts and may carry 0700 directories or a wider
+# umask, while the service owns no file in the release. Root keeps ownership; the
+# service group may enter every directory and read files, and execute only binaries.
+normalize_release() {
+  local root=$1
+  python3 - "$root" <<'PY'
+import os, pathlib, stat, sys
+
+root = pathlib.Path(sys.argv[1])
+for directory, dirs, files in os.walk(root):
+    os.chmod(directory, 0o750)
+    for name in files:
+        path = pathlib.Path(directory) / name
+        if path.is_symlink():
+            continue
+        executable = bool(path.stat().st_mode & 0o100)
+        os.chmod(path, 0o750 if executable else 0o640)
+PY
+  [[ -z $(find "$root" \( -type f -o -type d \) -perm /022 -print -quit) ]] ||
+    die "release contains group- or world-writable paths"
+  [[ -z $(find "$root" \( -type f -o -type d \) ! -group root -print -quit) ]] ||
+    die "release contains paths owned by another group"
+}
+
+# Prove the service can enter the working directory, execute the release script and
+# read the application and boot file, and that it cannot write into the release.
+probe_release_access() {
+  local dir=$1
+  local app
+  app=$(find "$dir/lib" -maxdepth 2 -name delivest_node.app -print -quit)
+  [[ -n $app ]] || return 1
+  runuser -u delivest-node -- bash -c '
+    cd "$1" && test -x bin/delivest_node && test -r "$2" && test -r "$1/releases/$3/start.boot"
+  ' _ "$dir" "$app" "$version" &&
+    ! runuser -u delivest-node -- test -w "$dir"
+}
+
+normalize_release "$work/unpacked/delivest_node"
+probe_release_access "$work/unpacked/delivest_node" ||
+  die "the Node service cannot read the unpacked release"
+
 # A verified archive commits this node ID before any package mutation. A retry
 # after apt or systemd interruption therefore recognizes its own Nginx.
 new_state_dir=0
@@ -111,6 +152,10 @@ if [[ ! -d /srv/delivest ]]; then
   install -d -m 0700 -o delivest-node -g delivest-node /srv/delivest
 fi
 install -d -m 0700 -o root -g root /etc/delivest-node
+# Certbot and every unit that runs it keep their temporary files here: the units use
+# a read-only filesystem, and /tmp is not part of the service namespace.
+install -d -m 0700 -o root -g root /var/lib/delivest-node/tmp
+chgrp delivest-node /var/lib/delivest-node/tmp
 install -d -m 0700 -o root -g root /etc/letsencrypt /var/lib/letsencrypt /var/log/letsencrypt
 install -d -m 0755 -o root -g root /var/log/nginx
 install -d -m 0755 -o root -g root /etc/nginx/conf.d/delivest-node
