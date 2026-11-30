@@ -10,6 +10,8 @@ import re
 import socket
 import ssl
 import subprocess
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -24,13 +26,78 @@ CERTS = Path(os.environ.get("DELIVEST_ROUTER_CERTS", "/etc/letsencrypt/live"))
 EMAIL = os.environ.get("DELIVEST_CERT_EMAIL", "")
 HOST_RE = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+# `nginx -t` writes its pid file before it validates the configuration. The units
+# keep a read-only filesystem, so the check runs under a private prefix in TMPDIR.
+ROUTE_CHECK_TIMEOUTS = tuple(float(value) for value in os.environ.get(
+    "DELIVEST_ROUTE_CHECK_TIMEOUTS", "0,2,5,10,20").split(","))
+
+
+def private_tmp():
+    return Path(os.environ.get("TMPDIR", "/tmp"))
+
+
+def stale_certificate(message):
+    text = (message or "").lower()
+    return "checkend" in text or "will expire" in text or "expires within one day" in text
 
 
 def run(*args):
-    result = subprocess.run(args, capture_output=True, text=True, timeout=240 if args[0] == "certbot" else 90)
+    timeout = 240 if args[0] == "certbot" else 90
+    result = subprocess.run([*args], capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"{args[0]} failed")
     return result.stdout + result.stderr
+
+
+def openssl(mode, *args):
+    """Run OpenSSL and keep its diagnosis, so a stale certificate is not read as a missing key.
+
+    `-checkhost` and `-checkend` report the outcome as `x509: ...` on stderr, so the
+    caller must read the output, not just the exit status.
+    """
+    result = subprocess.run(["openssl", mode, *args], capture_output=True, text=True, timeout=90)
+    if result.returncode:
+        detail = " ".join((result.stderr or result.stdout or "").split()).strip()
+        raise RuntimeError(f"openssl failed ({mode} {args[2]}): {detail}")
+    return result.stdout + result.stderr
+
+
+def test_config():
+    """Validate Nginx with a writable prefix instead of the read-only defaults."""
+    with tempfile.TemporaryDirectory(prefix="nginx-test-") as prefix:
+        prefix = Path(prefix)
+        (prefix / "logs").mkdir()
+        (prefix / "client_body_temp").mkdir()
+        result = subprocess.run(
+            ["nginx", "-t", "-p", str(prefix), "-c", "/etc/nginx/nginx.conf"],
+            capture_output=True, text=True, timeout=90,
+            env=dict(os.environ, TMPDIR=str(prefix / "client_body_temp")))
+    if result.returncode:
+        output = (result.stderr or result.stdout or "").lower()
+        if "no space left" in output:
+            raise RuntimeError("configuration check failed: no disk space")
+        if "open()" in output or "permission denied" in output:
+            raise RuntimeError("configuration check failed: filesystem is not writable")
+        raise RuntimeError("configuration check failed: invalid configuration")
+
+
+def certbot(*args):
+    work, logs = private_tmp() / "letsencrypt-work", private_tmp() / "letsencrypt-logs"
+    return run(["certbot", *args, "--work-dir", str(work), "--logs-dir", str(logs)])
+
+
+def wait_for_probe(check, timeouts=None):
+    """Retry a route probe until a reload takes effect or the bounded window closes."""
+    last = None
+    for pause in timeouts if timeouts is not None else ROUTE_CHECK_TIMEOUTS:
+        if pause:
+            time.sleep(pause)
+        try:
+            check()
+            return
+        except Exception as exc:
+            last = exc
+    raise RuntimeError(f"route check failed after reload: {last}")
 
 
 def validate(req):
@@ -126,7 +193,7 @@ def apply(path, content):
             path.unlink(missing_ok=True)
         else:
             write_atomic(path, content)
-        run("nginx", "-t")
+        test_config()
         run("systemctl", "reload", "nginx")
     except Exception:
         if previous is None:
@@ -134,7 +201,7 @@ def apply(path, content):
         else:
             write_atomic(path, previous)
         try:
-            run("nginx", "-t")
+            test_config()
             run("systemctl", "reload", "nginx")
         except Exception:
             pass
@@ -147,12 +214,17 @@ def certificate(hostname):
     if not cert.is_file() or not key_file.is_file():
         raise RuntimeError("certificate missing")
     try:
-        hostname_check = run("openssl", "x509", "-in", str(cert), "-noout", "-checkhost", hostname)
+        hostname_check = openssl("x509", "-in", str(cert), "-checkhost", hostname)
     except RuntimeError as exc:
         raise RuntimeError("certificate hostname does not match") from exc
     if "does match certificate" not in hostname_check:
         raise RuntimeError("certificate hostname does not match")
-    run("openssl", "x509", "-in", str(cert), "-noout", "-checkend", "86400")
+    try:
+        expiry_check = openssl("x509", "-in", str(cert), "-checkend", "86400")
+    except RuntimeError as exc:
+        raise RuntimeError("certificate expires within one day") from exc
+    if "will not expire" not in expiry_check:
+        raise RuntimeError("certificate expires within one day")
     # Check the private key can actually be loaded with the certificate.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(str(cert), str(key_file))
@@ -299,7 +371,7 @@ def handle(req):
                 previous_content = site.read_text()
                 apply(site, redirect_config(hostname, target))
                 try:
-                    probe_redirect(hostname, target)
+                    wait_for_probe(lambda: probe_redirect(hostname, target))
                 except Exception:
                     apply(site, previous_content)
                     raise
@@ -309,7 +381,7 @@ def handle(req):
             previous_content = site.read_text()
             apply(site, nginx_config(hostname, binding, port, True))
             try:
-                probe(hostname, binding)
+                wait_for_probe(lambda: probe(hostname, binding))
             except Exception:
                 apply(site, previous_content)
                 raise
@@ -339,12 +411,20 @@ def handle(req):
             apply(site, nginx_config(hostname, binding, port, False))
             try:
                 expiry = certificate(hostname)
-            except Exception:
-                run("certbot", "certonly", "--non-interactive", "--agree-tos", "--email", EMAIL,
-                    "--webroot", "-w", str(WEBROOT), "--cert-name", hostname, "-d", hostname)
-                expiry = certificate(hostname)
+            except RuntimeError as missing:
+                if not stale_certificate(str(missing)):
+                    raise
+                try:
+                    certbot("certonly", "--non-interactive", "--agree-tos", "--email", EMAIL,
+                            "--webroot", "-w", str(WEBROOT), "--cert-name", hostname, "-d", hostname)
+                except RuntimeError as exc:
+                    raise RuntimeError("certificate issuance failed") from exc
+                try:
+                    expiry = certificate(hostname)
+                except RuntimeError as exc:
+                    raise RuntimeError(f"certificate issuance did not produce a usable certificate: {exc}") from exc
             apply(site, nginx_config(hostname, binding, port, True))
-            probe(hostname, binding)
+            wait_for_probe(lambda: probe(hostname, binding))
             write_atomic(state_file, json.dumps({"binding_id": binding, "instance_id": req["instance_id"], "placement_revision": req["placement_revision"], "gateway_port": port, "state": "active"}))
             return {"hostname": hostname, "binding_id": binding, "certificate_expires_at": expiry, "verified": True}
         except Exception as original:
@@ -352,6 +432,8 @@ def handle(req):
                 apply(site, previous)
             except Exception as rollback:
                 raise RuntimeError(f"route failed; rollback failed: {rollback}") from original
+            if previous is None:
+                state_file.unlink(missing_ok=True)
             raise
 
 
@@ -415,16 +497,19 @@ def renew():
                             hostname = host_match.group(1)
                             hosts.append((hostname, record["binding_id"]))
             for hostname, _binding in hosts:
-                run("certbot", "renew", "--non-interactive", "--cert-name", hostname)
+                try:
+                    certbot("renew", "--non-interactive", "--cert-name", hostname)
+                except RuntimeError as exc:
+                    raise RuntimeError(f"certificate renewal failed for {hostname}") from exc
                 result["certificates"][hostname] = certificate(hostname)
-            run("nginx", "-t")
+            test_config()
             run("systemctl", "reload", "nginx")
             for hostname, binding in hosts:
                 record = read_state(paths(hostname)[1])
                 if record["state"] == "redirect":
-                    probe_redirect(hostname, record["target_hostname"])
+                    wait_for_probe(lambda: probe_redirect(hostname, record["target_hostname"]))
                 else:
-                    probe(hostname, binding)
+                    wait_for_probe(lambda: probe(hostname, binding))
             result["ok"] = True
         except Exception as exc:
             result["error"] = str(exc)

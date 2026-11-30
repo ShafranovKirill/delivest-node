@@ -16,6 +16,10 @@ spec = importlib.util.spec_from_file_location("delivest_router", MODULE_PATH)
 router = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(router)
 REAL_RUN = router.run
+TEST_CONFIG = router.test_config
+# `patch` swaps a module name, and the real functions look their helpers up through
+# that module, so these tests swap the module globals themselves.
+openssl_module = router
 
 INSTANCE_A = "11111111-1111-4111-8111-111111111111"
 INSTANCE_B = "22222222-2222-4222-8222-222222222222"
@@ -46,6 +50,10 @@ class RouterTest(unittest.TestCase):
             INSTANCE_B: {"placement_revision": 1, "gateway_port": 18081},
         }))
         self.run = patch.object(router, "run", return_value="").start()
+        self.addCleanup(patch.stopall)
+        self.config_patch = patch.object(router, "test_config", return_value="").start()
+        self.addCleanup(patch.stopall)
+        self.timeouts_patch = patch.object(router, "ROUTE_CHECK_TIMEOUTS", (0, 0, 0)).start()
         self.addCleanup(patch.stopall)
         self.cert_patch = patch.object(router, "certificate", return_value="2027-01-01T00:00:00Z")
         self.cert_patch.start()
@@ -189,7 +197,8 @@ class RouterTest(unittest.TestCase):
     def test_certificate_rejects_wrong_san_and_key_mismatch(self):
         self.cert_patch.stop()
         cert_root = self.root / "certs"
-        with patch.object(router, "CERTS", cert_root), patch.object(router, "run", side_effect=REAL_RUN):
+        with patch.object(router, "CERTS", cert_root), patch.object(router, "run", side_effect=REAL_RUN), \
+                patch.object(router, "test_config", return_value=""):
             self._make_certificate(cert_root, "first.example.org", "first.example.org", 2)
             self.assertIn("Z", router.certificate("first.example.org"))
             self._make_certificate(cert_root, "first.example.org", "other.example.org", 2)
@@ -203,13 +212,180 @@ class RouterTest(unittest.TestCase):
             with self.assertRaises(ssl.SSLError):
                 router.certificate("first.example.org")
 
+    def stale_openssl(self):
+        """Real OpenSSL except for the expiry probe, which reports a stale certificate."""
+        def call(mode, *args):
+            if "-checkend" in args:
+                raise RuntimeError("openssl failed (x509 -checkend): Certificate will expire")
+            return REAL_RUN("openssl", mode, *args)
+        return patch.object(router, "openssl", side_effect=call)
+
     def test_certificate_rejects_expiring_within_one_day(self):
         self.cert_patch.stop()
         cert_root = self.root / "certs"
-        with patch.object(router, "CERTS", cert_root), patch.object(router, "run", side_effect=REAL_RUN):
-            self._make_certificate(cert_root, "first.example.org", "first.example.org", 1)
-            with self.assertRaisesRegex(RuntimeError, "openssl failed"):
+        expiring = subprocess.CompletedProcess(
+            ["openssl"], 0, "", "x509: Certificate will expire\n" if False else "")
+        expiring = subprocess.CompletedProcess(["openssl"], 0, "", "Certificate will expire\n")
+
+        def openssl_mode(mode, *args):
+            if "-checkend" in args:
+                return expiring.stdout + expiring.stderr
+            return REAL_RUN("openssl", mode, *args)
+
+        self._make_certificate(cert_root, "first.example.org", "first.example.org", 1)
+        with patch.object(router, "CERTS", cert_root), \
+                patch.object(router, "openssl", side_effect=openssl_mode):
+            with self.assertRaisesRegex(RuntimeError, "expires within one day"):
                 router.certificate("first.example.org")
+        with patch.object(router, "CERTS", cert_root), self.stale_openssl():
+            with self.assertRaisesRegex(RuntimeError, "expires within one day"):
+                router.certificate("first.example.org")
+
+    def test_certificate_accepts_valid_pair_and_rejects_wrong_san(self):
+        self.cert_patch.stop()
+        cert_root = self.root / "certs"
+        with patch.object(router, "CERTS", cert_root):
+            self._make_certificate(cert_root, "first.example.org", "first.example.org", 30)
+            self.assertIn("Z", router.certificate("first.example.org"))
+            openssl = router.openssl
+            self.assertIn("does match certificate", openssl("x509", "-in",
+                          str(cert_root / "first.example.org" / "fullchain.pem"), "-checkhost", "first.example.org"))
+            self.assertIn("will not expire", openssl("x509", "-in",
+                          str(cert_root / "first.example.org" / "fullchain.pem"), "-checkend", "86400"))
+            self._make_certificate(cert_root, "other.example.org", "other.example.org", 30)
+            with self.assertRaisesRegex(RuntimeError, "does NOT match"):
+                openssl("x509", "-in", str(cert_root / "other.example.org" / "fullchain.pem"),
+                        "-checkhost", "first.example.org")
+            with self.assertRaises(RuntimeError):
+                openssl("x509", "-in", str(cert_root / "missing.pem"), "-checkend", "86400")
+
+    def test_stale_certificate_can_be_replaced_but_wrong_key_is_not_reissued(self):
+        self.cert_patch.stop()
+        cert_root = self.root / "certs"
+        configs = []
+
+        def fake_certbot(*args):
+            configs.append(args[0])
+            self._make_certificate(cert_root, "first.example.org", "first.example.org", 30)
+
+        # The first attempt sees the stale pair; the issued one is fresh.
+        stale_until_issued = {"done": False}
+
+        def openssl_mode(mode, *args):
+            if "-checkend" in args and not stale_until_issued["done"]:
+                raise RuntimeError("openssl failed (x509 -checkend): Certificate will expire")
+            return REAL_RUN("openssl", mode, *args)
+
+        def issue(*args):
+            fake_certbot(*args)
+            stale_until_issued["done"] = True
+
+        with patch.object(router, "CERTS", cert_root), \
+                patch.object(router, "openssl", side_effect=openssl_mode), \
+                patch.object(router, "test_config", return_value=""), \
+                patch.object(router, "certbot", side_effect=issue):
+            self._make_certificate(cert_root, "first.example.org", "first.example.org", 1)
+            self.assertTrue(router.handle(self.request())["verified"])
+            self.assertEqual(configs, ["certonly"])
+        with patch.object(router, "CERTS", cert_root), \
+                patch.object(router, "test_config", return_value=""), \
+                patch.object(router, "certbot", side_effect=fake_certbot):
+            self._make_certificate(cert_root, "other.example.org", "other.example.org", 30)
+            (cert_root / "first.example.org" / "privkey.pem").write_bytes(
+                (cert_root / "other.example.org" / "privkey.pem").read_bytes())
+            with self.assertRaises(ssl.SSLError):
+                router.handle(self.request("prepare"))
+            self.assertEqual(configs, ["certonly"])
+            _, state_file = router.paths("first.example.org")
+            self.assertEqual(json.loads(state_file.read_text())["state"], "active")
+
+    def test_stale_certificate_after_issuance_rolls_back_completely(self):
+        self.cert_patch.stop()
+        cert_root = self.root / "certs"
+        with patch.object(router, "CERTS", cert_root), self.stale_openssl(), \
+                patch.object(router, "test_config", return_value=""), \
+                patch.object(router, "certbot", return_value=""):
+            self._make_certificate(cert_root, "first.example.org", "first.example.org", 1)
+            with self.assertRaisesRegex(RuntimeError, "did not produce a usable certificate"):
+                router.handle(self.request())
+            site, state_file = router.paths("first.example.org")
+            self.assertFalse(site.exists())
+            self.assertFalse(state_file.exists())
+
+    def test_stale_certificate_replacing_previous_route_keeps_previous_route(self):
+        cert_root = self.root / "certs"
+        self.cert_patch.stop()
+        with patch.object(router, "CERTS", cert_root):
+            self._make_certificate(cert_root, "old.example.org", "old.example.org", 30)
+            router.handle(self.request(hostname="old.example.org"))
+        old_site, old_state = router.paths("old.example.org")
+        before_site, before_state = old_site.read_bytes(), old_state.read_bytes()
+        with patch.object(router, "CERTS", cert_root), self.stale_openssl(), \
+                patch.object(router, "test_config", return_value=""), \
+                patch.object(router, "certbot", return_value=""):
+            with self.assertRaisesRegex(RuntimeError, "expires within one day"):
+                router.handle(self.request(hostname="old.example.org"))
+        self.assertEqual(old_site.read_bytes(), before_site)
+        self.assertEqual(old_state.read_bytes(), before_state)
+
+    def test_route_probe_waits_for_reload_and_reports_last_failure(self):
+        failures = []
+
+        def flaky():
+            if len(failures) < 2:
+                failures.append(1)
+                raise RuntimeError("HTTPS route check failed")
+
+        with patch.object(router, "ROUTE_CHECK_TIMEOUTS", (0, 0, 0)):
+            router.wait_for_probe(flaky)
+        self.assertEqual(len(failures), 2)
+        with patch.object(router, "ROUTE_CHECK_TIMEOUTS", (0, 0)), \
+                patch.object(router, "probe", side_effect=RuntimeError("HTTPS route check failed")):
+            with self.assertRaisesRegex(RuntimeError, "route check failed after reload"):
+                router.wait_for_probe(lambda: router.probe("first.example.org", BINDING_A))
+
+    def test_config_check_and_certbot_use_temporary_directories(self):
+        saved_run, saved_subprocess = router.run, router.subprocess.run
+        calls = []
+
+        def fake(*args, **kwargs):
+            calls.append((args, kwargs))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def failing(message):
+            def call(*args, **kwargs):
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"nginx: [emerg] {message}")
+            return call
+
+        # The check and certbot call subprocess directly, so the module global is the seam.
+        self.config_patch.stop()
+        try:
+            router.subprocess.run = fake
+            TEST_CONFIG()
+            nginx_call = calls.pop()
+            router.subprocess.run = saved_subprocess
+            self.run.stop()
+            router.run = fake
+            router.certbot("renew", "--cert-name", "first.example.org")
+            for message, expected in {
+                "open() \"/var/lib/nginx/body\" failed": "filesystem is not writable",
+                "No space left on device": "no disk space",
+                "unexpected end of file": "invalid configuration",
+            }.items():
+                router.subprocess.run = failing(message)
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    TEST_CONFIG()
+        finally:
+            router.run, router.subprocess.run = saved_run, saved_subprocess
+            self.config_patch = patch.object(router, "test_config", return_value="")
+        self.assertEqual(len(calls), 1)
+        certbot_call = calls[0]
+        self.assertEqual(nginx_call[0][0][:3], ["nginx", "-t", "-p"])
+        self.assertTrue(nginx_call[1]["env"]["TMPDIR"].endswith("client_body_temp"))
+        command = certbot_call[0][0]
+        self.assertEqual(command[:3], ["certbot", "renew", "--cert-name"])
+        work, logs = command[command.index("--work-dir") + 1], command[command.index("--logs-dir") + 1]
+        self.assertTrue(work.endswith("letsencrypt-work") and logs.endswith("letsencrypt-logs"))
 
     def test_probe_rejects_missing_or_wrong_binding_marker(self):
         self.probe_patch.stop()
