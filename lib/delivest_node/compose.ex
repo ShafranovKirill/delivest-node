@@ -74,6 +74,36 @@ defmodule DelivestNode.Compose do
     run(instance, ["exec", "-T", "server", "bin/delivest", "rpc", expression])
   end
 
+  def mobile_registry(instance) do
+    with {:ok, _} <- configuration(instance, timeout_seconds: 5),
+         {:ok, output} <-
+           run(
+             instance,
+             [
+               "exec",
+               "-T",
+               "server",
+               "bin/delivest",
+               "eval",
+               "Delivest.Release.export_mobile_registry()"
+             ],
+             timeout_seconds: 5
+           ),
+         [body] <-
+           output
+           |> String.split("\n", trim: true)
+           |> Enum.filter(&String.starts_with?(&1, "DELIVEST_MOBILE_REGISTRY=")),
+         {:ok, registry} <-
+           Jason.decode(String.replace_prefix(body, "DELIVEST_MOBILE_REGISTRY=", "")),
+         true <-
+           is_map(registry) and is_integer(registry["registry_revision"]) and
+             is_list(registry["applications"]) do
+      {:ok, registry}
+    else
+      _ -> {:error, :registry_unavailable}
+    end
+  end
+
   def config(instance), do: configuration(instance)
 
   def candidate_config(instance, compose_file, env_file) do
@@ -208,8 +238,8 @@ defmodule DelivestNode.Compose do
     end
   end
 
-  def configuration(instance) do
-    with {:ok, output} <- run(instance, ["config", "--format", "json"]),
+  def configuration(instance, opts \\ []) do
+    with {:ok, output} <- run(instance, ["config", "--format", "json"], opts),
          {:ok, %{"services" => services} = config} <- Jason.decode(json_body(output)),
          true <- Enum.sort(Map.keys(services)) == Enum.sort(@services),
          true <- gateway_port(services["gateway"]) == instance["gateway_port"],
@@ -241,7 +271,7 @@ defmodule DelivestNode.Compose do
 
   defp no_public_port?(service), do: Map.get(service, "ports", []) == []
 
-  defp run(instance, args) do
+  defp run(instance, args, extra_opts \\ []) do
     base = [
       "compose",
       "-p",
@@ -262,7 +292,7 @@ defmodule DelivestNode.Compose do
       ]
     ]
 
-    case runner.cmd("docker", base ++ env ++ files ++ args, options) do
+    case runner.cmd("docker", base ++ env ++ files ++ args, options ++ extra_opts) do
       {output, 0} -> {:ok, output}
       {_output, _status} -> {:error, %{"reason" => "Docker Compose command failed"}}
     end
