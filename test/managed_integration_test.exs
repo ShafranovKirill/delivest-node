@@ -71,12 +71,14 @@ defmodule DelivestNode.ManagedIntegrationTest do
     defp rpc("Delivest.Release.setup_managed()"), do: {"ok\n", 0}
 
     defp rpc("Delivest.Release.check_managed_storage()") do
-      if Process.get(:storage_failure) do
-        {Jason.encode!(%{"public_upload" => false}), 0}
-      else
-        {Jason.encode!(
-           Map.new(~w(public_upload public_read private_signed internal_endpoint), &{&1, true})
-         ), 0}
+      case Process.get(:storage_failure) do
+        nil ->
+          {Jason.encode!(
+             Map.new(~w(public_upload public_read private_signed internal_endpoint), &{&1, true})
+           ), 0}
+
+        stage ->
+          {Jason.encode!(%{"storage_error" => stage}), 0}
       end
     end
 
@@ -136,7 +138,7 @@ defmodule DelivestNode.ManagedIntegrationTest do
       end)
 
     Process.put(:gateway_port, port)
-    Process.put(:storage_failure, true)
+    Process.put(:storage_failure, "private_internal_put")
 
     on_exit(fn ->
       Enum.each(previous, fn {key, value} -> Application.put_env(:delivest_node, key, value) end)
@@ -176,7 +178,14 @@ defmodule DelivestNode.ManagedIntegrationTest do
     volume = Path.join(instance["project_dir"], "postgres-data")
     File.mkdir_p!(volume)
     File.write!(Path.join(volume, "sentinel"), "keep")
-    assert {:error, _} = Managed.create(instance, args)
+
+    assert {:error,
+            %{
+              "reason" =>
+                "private bucket internal PUT failed; check SeaweedFS storage and free disk"
+            }} =
+             Managed.create(instance, args)
+
     assert :ok = Journal.finish(path, "error", %{"reason" => "storage check"})
     env = File.read!(instance["env_file"])
     assert String.contains?(env, "ADMIN_PASSWORD=")
@@ -187,7 +196,12 @@ defmodule DelivestNode.ManagedIntegrationTest do
     assert Managed.stage(instance) == "routes_prepared"
     assert :none = Managed.credentials(instance)
 
-    Process.put(:storage_failure, false)
+    Process.put(:storage_failure, "unrecognized_stage")
+
+    assert {:error, %{"reason" => "public or private object storage check failed"}} =
+             Managed.check_storage(instance)
+
+    Process.put(:storage_failure, nil)
     second = command(uuid(), id, args)
     assert {:new, second_path, ^instance} = Journal.claim(second, @node)
     assert {:ok, %{"stage" => "ready", "project_name" => _}} = Managed.create(instance, args)
