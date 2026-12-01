@@ -150,6 +150,13 @@ defmodule DelivestNode.Compose do
     end
   end
 
+  def storage_volume_absent?(instance) do
+    case listed_volumes() do
+      {:ok, names} -> (instance["project_name"] <> "_s3_data") not in names
+      _ -> false
+    end
+  end
+
   defp listed_volumes do
     runner = Config.get(:runner, DelivestNode.Shell)
 

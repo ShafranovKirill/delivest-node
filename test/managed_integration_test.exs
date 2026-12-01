@@ -35,6 +35,14 @@ defmodule DelivestNode.ManagedIntegrationTest do
       {Jason.encode!(manifest), 0}
     end
 
+    def cmd("docker", ["volume", "ls", "--format", "{{.Name}}"], _opts) do
+      case Process.get(:storage_volume_state, :absent) do
+        :absent -> {"", 0}
+        :present -> {Process.get(:project_name) <> "_s3_data\n", 0}
+        :error -> {"Docker unavailable", 1}
+      end
+    end
+
     def cmd("docker", args, _opts) do
       command =
         Enum.drop_while(args, &(&1 != "config" && &1 != "up" && &1 != "ps" && &1 != "exec"))
@@ -175,6 +183,7 @@ defmodule DelivestNode.ManagedIntegrationTest do
     assert Managed.valid_args?(args)
     assert {:ok, _} = Managed.target(id, 1, args)
     assert {:new, path, instance} = Journal.claim(first, @node)
+    Process.put(:project_name, instance["project_name"])
     volume = Path.join(instance["project_dir"], "postgres-data")
     File.mkdir_p!(volume)
     File.write!(Path.join(volume, "sentinel"), "keep")
@@ -189,6 +198,7 @@ defmodule DelivestNode.ManagedIntegrationTest do
     assert :ok = Journal.finish(path, "error", %{"reason" => "storage check"})
     env = File.read!(instance["env_file"])
     assert String.contains?(env, "ADMIN_PASSWORD=")
+    assert String.contains?(env, "SEAWEEDFS_SMALL_DISK=true")
 
     assert File.read!(Path.join(instance["project_dir"], "deploy/nginx/gateway.conf.template")) ==
              "gateway\n"
@@ -219,6 +229,19 @@ defmodule DelivestNode.ManagedIntegrationTest do
     assert {:ok, %{"admin_password" => ^password}} = Managed.credentials(instance)
     assert :ok = Managed.ack_credentials(instance)
     assert :none = Managed.credentials(instance)
+  end
+
+  test "existing S3 data or unavailable Docker leaves fresh env without the small-disk flag" do
+    for state <- [:present, :error] do
+      id = uuid()
+      args = args(Process.get(:gateway_port) + if(state == :present, do: 0, else: 1))
+      assert {:ok, instance} = Managed.target(id, 1, args)
+      Process.put(:project_name, instance["project_name"])
+      Process.put(:storage_volume_state, state)
+      assert {:error, _} = Managed.create(instance, args)
+      refute File.read!(instance["env_file"]) =~ "SEAWEEDFS_SMALL_DISK"
+      assert :ok = Registry.remove(id)
+    end
   end
 
   defp uuid do

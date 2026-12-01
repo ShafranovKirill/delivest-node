@@ -304,6 +304,11 @@ defmodule DelivestNode.Managed do
         "APP_TIMEZONE" => "Europe/Moscow"
       }
 
+      vars =
+        if Compose.storage_volume_absent?(instance),
+          do: Map.put(vars, "SEAWEEDFS_SMALL_DISK", "true"),
+          else: vars
+
       content = Enum.map_join(vars, "\n", fn {key, value} -> key <> "=" <> value end) <> "\n"
       temp = path <> "." <> random.(8) <> ".new"
 
