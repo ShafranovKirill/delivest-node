@@ -43,6 +43,14 @@ defmodule DelivestNode.ManagedIntegrationTest do
       end
     end
 
+    def cmd("docker", ["image", "pull", image], _opts) do
+      Process.put(:pulled_images, Process.get(:pulled_images, []) ++ [image])
+
+      if Process.get(:failed_image) && String.contains?(image, Process.get(:failed_image)),
+        do: {"registry error with private details", 1},
+        else: {"pulled", 0}
+    end
+
     def cmd("docker", args, _opts) do
       command =
         Enum.drop_while(args, &(&1 != "config" && &1 != "up" && &1 != "ps" && &1 != "exec"))
@@ -50,7 +58,12 @@ defmodule DelivestNode.ManagedIntegrationTest do
       case command do
         ["config" | _] ->
           port = Process.get(:gateway_port)
-          services = Map.new(~w(gateway server client postgres s3), &{&1, %{}})
+
+          services =
+            Map.new(~w(gateway server client postgres s3), fn name ->
+              {name,
+               %{"image" => "registry.example.org/#{name}@sha256:" <> String.duplicate("a", 64)}}
+            end)
 
           services =
             put_in(services, ["gateway", "ports"], [
@@ -60,6 +73,7 @@ defmodule DelivestNode.ManagedIntegrationTest do
           {Jason.encode!(%{"services" => services}), 0}
 
         ["up" | _] ->
+          Process.put(:compose_up_count, Process.get(:compose_up_count, 0) + 1)
           {"", 0}
 
         ["ps" | _] ->
@@ -242,6 +256,28 @@ defmodule DelivestNode.ManagedIntegrationTest do
       refute File.read!(instance["env_file"]) =~ "SEAWEEDFS_SMALL_DISK"
       assert :ok = Registry.remove(id)
     end
+  end
+
+  test "failed pinned image blocks Compose and a retry keeps the same placement and env" do
+    id = uuid()
+    args = args(Process.get(:gateway_port))
+    assert {:ok, instance} = Managed.target(id, 1, args)
+    Process.put(:project_name, instance["project_name"])
+    Process.put(:failed_image, "/s3@")
+
+    assert {:error, %{"reason" => reason}} = Managed.create(instance, args)
+    assert reason =~ "s3 image pull failed: registry.example.org/s3@sha256:"
+    refute reason =~ "private details"
+    assert Process.get(:compose_up_count, 0) == 0
+    assert length(Process.get(:pulled_images)) == 5
+    env = File.read!(instance["env_file"])
+
+    Process.put(:failed_image, nil)
+    Process.put(:storage_failure, nil)
+    assert {:ok, %{"stage" => "ready"}} = Managed.create(instance, args)
+    assert Process.get(:compose_up_count) == 1
+    assert File.read!(instance["env_file"]) == env
+    assert :ok = Registry.remove(id)
   end
 
   defp uuid do
