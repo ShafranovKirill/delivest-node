@@ -80,8 +80,9 @@ defmodule DelivestNode.Managed do
          :ok <- checkpoint(dir, "package_verified", progress),
          :ok <- ensure_package_paths(instance),
          :ok <- ensure_env(instance, args, manifest),
+         :ok <- Compose.pull_pinned_images(instance),
          {:ok, _} <- Registry.put(instance),
-         {:ok, _} <- Compose.up(instance),
+         {:ok, _} <- Compose.up(instance, "never"),
          :ok <- checkpoint(dir, "started", progress),
          :ok <- wait_for_server(instance, 30),
          :ok <- setup(instance),
@@ -304,6 +305,11 @@ defmodule DelivestNode.Managed do
         "APP_TIMEZONE" => "Europe/Moscow"
       }
 
+      vars =
+        if Compose.storage_volume_absent?(instance),
+          do: Map.put(vars, "SEAWEEDFS_SMALL_DISK", "true"),
+          else: vars
+
       content = Enum.map_join(vars, "\n", fn {key, value} -> key <> "=" <> value end) <> "\n"
       temp = path <> "." <> random.(8) <> ".new"
 
@@ -400,13 +406,36 @@ defmodule DelivestNode.Managed do
 
   def check_storage(instance) do
     with {:ok, output} <- Compose.rpc(instance, "Delivest.Release.check_managed_storage()"),
-         {:ok, checks} <- parse_rpc_json(output),
-         true <-
-           Enum.all?(~w(public_upload public_read private_signed internal_endpoint), &checks[&1]) do
-      :ok
+         {:ok, checks} <- parse_rpc_json(output) do
+      if Enum.all?(~w(public_upload public_read private_signed internal_endpoint), &checks[&1]) do
+        :ok
+      else
+        {:error, %{"reason" => storage_failure_reason(checks["storage_error"])}}
+      end
     else
       _ -> {:error, %{"reason" => "public or private object storage check failed"}}
     end
+  end
+
+  defp storage_failure_reason(stage) do
+    Map.get(
+      %{
+        "public_internal_put" =>
+          "public bucket internal PUT failed; check SeaweedFS storage and free disk",
+        "private_internal_put" =>
+          "private bucket internal PUT failed; check SeaweedFS storage and free disk",
+        "public_signed_put" =>
+          "public media signed PUT failed; check HTTPS media route and S3 access",
+        "public_get" => "public media GET failed; check HTTPS media route",
+        "private_signed_get" =>
+          "private media signed GET failed; check signing and HTTPS media route",
+        "private_anonymous_get" =>
+          "private media anonymous GET was not denied; check bucket access policy",
+        "media_url" => "media URL generation failed; check storage and public URL configuration"
+      },
+      stage,
+      "public or private object storage check failed"
+    )
   end
 
   def credentials(instance) do

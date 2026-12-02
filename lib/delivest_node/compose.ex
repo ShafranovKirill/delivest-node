@@ -59,14 +59,36 @@ defmodule DelivestNode.Compose do
     end
   end
 
-  def up(instance) do
+  def up(instance, pull_policy \\ "always") when pull_policy in ["always", "never"] do
     with {:ok, _} <- configuration(instance),
          {:ok, _} <-
-           run(instance, ["up", "--detach", "--no-build", "--pull", "always" | @services]),
+           run(instance, ["up", "--detach", "--no-build", "--pull", pull_policy | @services]),
          {:ok, %{"status" => "running"}} <- status(instance) do
       {:ok, %{"status" => "running"}}
     else
       _ -> {:error, %{"reason" => "Compose project did not become healthy"}}
+    end
+  end
+
+  def pull_pinned_images(instance) do
+    with {:ok, %{"services" => services}} <- configuration(instance) do
+      Enum.reduce_while(@services, :ok, fn service, _ ->
+        image = get_in(services, [service, "image"])
+
+        cond do
+          not (is_binary(image) and
+                   Regex.match?(~r/\A[a-z0-9][a-z0-9._\/:\-]*@sha256:[0-9a-f]{64}\z/, image)) ->
+            {:halt, {:error, %{"reason" => "#{service} image is not pinned to a digest"}}}
+
+          true ->
+            runner = Config.get(:runner, DelivestNode.Shell)
+
+            case runner.cmd("docker", ["image", "pull", image], []) do
+              {_, 0} -> {:cont, :ok}
+              _ -> {:halt, {:error, %{"reason" => "#{service} image pull failed: #{image}"}}}
+            end
+        end
+      end)
     end
   end
 
@@ -147,6 +169,13 @@ defmodule DelivestNode.Compose do
 
       _ ->
         false
+    end
+  end
+
+  def storage_volume_absent?(instance) do
+    case listed_volumes() do
+      {:ok, names} -> (instance["project_name"] <> "_s3_data") not in names
+      _ -> false
     end
   end
 
