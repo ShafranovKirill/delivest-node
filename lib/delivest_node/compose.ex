@@ -59,10 +59,10 @@ defmodule DelivestNode.Compose do
     end
   end
 
-  def up(instance) do
+  def up(instance, pull_policy \\ "always") when pull_policy in ["always", "never"] do
     with {:ok, _} <- configuration(instance),
          {:ok, _} <-
-           run(instance, ["up", "--detach", "--no-build", "--pull", "always" | @services]),
+           run(instance, ["up", "--detach", "--no-build", "--pull", pull_policy | @services]),
          {:ok, %{"status" => "running"}} <- status(instance) do
       {:ok, %{"status" => "running"}}
     else
@@ -70,8 +70,60 @@ defmodule DelivestNode.Compose do
     end
   end
 
+  def pull_pinned_images(instance) do
+    with {:ok, %{"services" => services}} <- configuration(instance) do
+      Enum.reduce_while(@services, :ok, fn service, _ ->
+        image = get_in(services, [service, "image"])
+
+        cond do
+          not (is_binary(image) and
+                   Regex.match?(~r/\A[a-z0-9][a-z0-9._\/:\-]*@sha256:[0-9a-f]{64}\z/, image)) ->
+            {:halt, {:error, %{"reason" => "#{service} image is not pinned to a digest"}}}
+
+          true ->
+            runner = Config.get(:runner, DelivestNode.Shell)
+
+            case runner.cmd("docker", ["image", "pull", image], []) do
+              {_, 0} -> {:cont, :ok}
+              _ -> {:halt, {:error, %{"reason" => "#{service} image pull failed: #{image}"}}}
+            end
+        end
+      end)
+    end
+  end
+
   def rpc(instance, expression) when is_binary(expression) do
     run(instance, ["exec", "-T", "server", "bin/delivest", "rpc", expression])
+  end
+
+  def mobile_registry(instance) do
+    with {:ok, _} <- configuration(instance, timeout_seconds: 5),
+         {:ok, output} <-
+           run(
+             instance,
+             [
+               "exec",
+               "-T",
+               "server",
+               "bin/delivest",
+               "eval",
+               "Delivest.Release.export_mobile_registry()"
+             ],
+             timeout_seconds: 5
+           ),
+         [body] <-
+           output
+           |> String.split("\n", trim: true)
+           |> Enum.filter(&String.starts_with?(&1, "DELIVEST_MOBILE_REGISTRY=")),
+         {:ok, registry} <-
+           Jason.decode(String.replace_prefix(body, "DELIVEST_MOBILE_REGISTRY=", "")),
+         true <-
+           is_map(registry) and is_integer(registry["registry_revision"]) and
+             is_list(registry["applications"]) do
+      {:ok, registry}
+    else
+      _ -> {:error, :registry_unavailable}
+    end
   end
 
   def config(instance), do: configuration(instance)
@@ -150,6 +202,13 @@ defmodule DelivestNode.Compose do
     end
   end
 
+  def storage_volume_absent?(instance) do
+    case listed_volumes() do
+      {:ok, names} -> (instance["project_name"] <> "_s3_data") not in names
+      _ -> false
+    end
+  end
+
   defp listed_volumes do
     runner = Config.get(:runner, DelivestNode.Shell)
 
@@ -208,8 +267,8 @@ defmodule DelivestNode.Compose do
     end
   end
 
-  def configuration(instance) do
-    with {:ok, output} <- run(instance, ["config", "--format", "json"]),
+  def configuration(instance, opts \\ []) do
+    with {:ok, output} <- run(instance, ["config", "--format", "json"], opts),
          {:ok, %{"services" => services} = config} <- Jason.decode(json_body(output)),
          true <- Enum.sort(Map.keys(services)) == Enum.sort(@services),
          true <- gateway_port(services["gateway"]) == instance["gateway_port"],
@@ -241,7 +300,7 @@ defmodule DelivestNode.Compose do
 
   defp no_public_port?(service), do: Map.get(service, "ports", []) == []
 
-  defp run(instance, args) do
+  defp run(instance, args, extra_opts \\ []) do
     base = [
       "compose",
       "-p",
@@ -262,7 +321,7 @@ defmodule DelivestNode.Compose do
       ]
     ]
 
-    case runner.cmd("docker", base ++ env ++ files ++ args, options) do
+    case runner.cmd("docker", base ++ env ++ files ++ args, options ++ extra_opts) do
       {output, 0} -> {:ok, output}
       {_output, _status} -> {:error, %{"reason" => "Docker Compose command failed"}}
     end

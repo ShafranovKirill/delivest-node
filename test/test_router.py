@@ -258,9 +258,13 @@ class RouterTest(unittest.TestCase):
             self.assertIn("will not expire", openssl("x509", "-in",
                           str(cert_root / "first.example.org" / "fullchain.pem"), "-checkend", "86400"))
             self._make_certificate(cert_root, "other.example.org", "other.example.org", 30)
-            with self.assertRaisesRegex(RuntimeError, "does NOT match"):
-                openssl("x509", "-in", str(cert_root / "other.example.org" / "fullchain.pem"),
-                        "-checkhost", "first.example.org")
+            # OpenSSL 3.0 exits successfully for a hostname mismatch, while newer
+            # versions can return a nonzero status. The certificate check must
+            # reject both forms of the same result.
+            (cert_root / "first.example.org" / "fullchain.pem").write_bytes(
+                (cert_root / "other.example.org" / "fullchain.pem").read_bytes())
+            with self.assertRaisesRegex(RuntimeError, "hostname does not match"):
+                router.certificate("first.example.org")
             with self.assertRaises(RuntimeError):
                 openssl("x509", "-in", str(cert_root / "missing.pem"), "-checkend", "86400")
 

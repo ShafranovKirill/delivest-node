@@ -35,6 +35,22 @@ defmodule DelivestNode.ManagedIntegrationTest do
       {Jason.encode!(manifest), 0}
     end
 
+    def cmd("docker", ["volume", "ls", "--format", "{{.Name}}"], _opts) do
+      case Process.get(:storage_volume_state, :absent) do
+        :absent -> {"", 0}
+        :present -> {Process.get(:project_name) <> "_s3_data\n", 0}
+        :error -> {"Docker unavailable", 1}
+      end
+    end
+
+    def cmd("docker", ["image", "pull", image], _opts) do
+      Process.put(:pulled_images, Process.get(:pulled_images, []) ++ [image])
+
+      if Process.get(:failed_image) && String.contains?(image, Process.get(:failed_image)),
+        do: {"registry error with private details", 1},
+        else: {"pulled", 0}
+    end
+
     def cmd("docker", args, _opts) do
       command =
         Enum.drop_while(args, &(&1 != "config" && &1 != "up" && &1 != "ps" && &1 != "exec"))
@@ -42,7 +58,12 @@ defmodule DelivestNode.ManagedIntegrationTest do
       case command do
         ["config" | _] ->
           port = Process.get(:gateway_port)
-          services = Map.new(~w(gateway server client postgres s3), &{&1, %{}})
+
+          services =
+            Map.new(~w(gateway server client postgres s3), fn name ->
+              {name,
+               %{"image" => "registry.example.org/#{name}@sha256:" <> String.duplicate("a", 64)}}
+            end)
 
           services =
             put_in(services, ["gateway", "ports"], [
@@ -52,6 +73,7 @@ defmodule DelivestNode.ManagedIntegrationTest do
           {Jason.encode!(%{"services" => services}), 0}
 
         ["up" | _] ->
+          Process.put(:compose_up_count, Process.get(:compose_up_count, 0) + 1)
           {"", 0}
 
         ["ps" | _] ->
@@ -71,12 +93,14 @@ defmodule DelivestNode.ManagedIntegrationTest do
     defp rpc("Delivest.Release.setup_managed()"), do: {"ok\n", 0}
 
     defp rpc("Delivest.Release.check_managed_storage()") do
-      if Process.get(:storage_failure) do
-        {Jason.encode!(%{"public_upload" => false}), 0}
-      else
-        {Jason.encode!(
-           Map.new(~w(public_upload public_read private_signed internal_endpoint), &{&1, true})
-         ), 0}
+      case Process.get(:storage_failure) do
+        nil ->
+          {Jason.encode!(
+             Map.new(~w(public_upload public_read private_signed internal_endpoint), &{&1, true})
+           ), 0}
+
+        stage ->
+          {Jason.encode!(%{"storage_error" => stage}), 0}
       end
     end
 
@@ -136,7 +160,7 @@ defmodule DelivestNode.ManagedIntegrationTest do
       end)
 
     Process.put(:gateway_port, port)
-    Process.put(:storage_failure, true)
+    Process.put(:storage_failure, "private_internal_put")
 
     on_exit(fn ->
       Enum.each(previous, fn {key, value} -> Application.put_env(:delivest_node, key, value) end)
@@ -173,13 +197,22 @@ defmodule DelivestNode.ManagedIntegrationTest do
     assert Managed.valid_args?(args)
     assert {:ok, _} = Managed.target(id, 1, args)
     assert {:new, path, instance} = Journal.claim(first, @node)
+    Process.put(:project_name, instance["project_name"])
     volume = Path.join(instance["project_dir"], "postgres-data")
     File.mkdir_p!(volume)
     File.write!(Path.join(volume, "sentinel"), "keep")
-    assert {:error, _} = Managed.create(instance, args)
+
+    assert {:error,
+            %{
+              "reason" =>
+                "private bucket internal PUT failed; check SeaweedFS storage and free disk"
+            }} =
+             Managed.create(instance, args)
+
     assert :ok = Journal.finish(path, "error", %{"reason" => "storage check"})
     env = File.read!(instance["env_file"])
     assert String.contains?(env, "ADMIN_PASSWORD=")
+    assert String.contains?(env, "SEAWEEDFS_SMALL_DISK=true")
 
     assert File.read!(Path.join(instance["project_dir"], "deploy/nginx/gateway.conf.template")) ==
              "gateway\n"
@@ -187,7 +220,12 @@ defmodule DelivestNode.ManagedIntegrationTest do
     assert Managed.stage(instance) == "routes_prepared"
     assert :none = Managed.credentials(instance)
 
-    Process.put(:storage_failure, false)
+    Process.put(:storage_failure, "unrecognized_stage")
+
+    assert {:error, %{"reason" => "public or private object storage check failed"}} =
+             Managed.check_storage(instance)
+
+    Process.put(:storage_failure, nil)
     second = command(uuid(), id, args)
     assert {:new, second_path, ^instance} = Journal.claim(second, @node)
     assert {:ok, %{"stage" => "ready", "project_name" => _}} = Managed.create(instance, args)
@@ -205,6 +243,41 @@ defmodule DelivestNode.ManagedIntegrationTest do
     assert {:ok, %{"admin_password" => ^password}} = Managed.credentials(instance)
     assert :ok = Managed.ack_credentials(instance)
     assert :none = Managed.credentials(instance)
+  end
+
+  test "existing S3 data or unavailable Docker leaves fresh env without the small-disk flag" do
+    for state <- [:present, :error] do
+      id = uuid()
+      args = args(Process.get(:gateway_port) + if(state == :present, do: 0, else: 1))
+      assert {:ok, instance} = Managed.target(id, 1, args)
+      Process.put(:project_name, instance["project_name"])
+      Process.put(:storage_volume_state, state)
+      assert {:error, _} = Managed.create(instance, args)
+      refute File.read!(instance["env_file"]) =~ "SEAWEEDFS_SMALL_DISK"
+      assert :ok = Registry.remove(id)
+    end
+  end
+
+  test "failed pinned image blocks Compose and a retry keeps the same placement and env" do
+    id = uuid()
+    args = args(Process.get(:gateway_port))
+    assert {:ok, instance} = Managed.target(id, 1, args)
+    Process.put(:project_name, instance["project_name"])
+    Process.put(:failed_image, "/s3@")
+
+    assert {:error, %{"reason" => reason}} = Managed.create(instance, args)
+    assert reason =~ "s3 image pull failed: registry.example.org/s3@sha256:"
+    refute reason =~ "private details"
+    assert Process.get(:compose_up_count, 0) == 0
+    assert length(Process.get(:pulled_images)) == 5
+    env = File.read!(instance["env_file"])
+
+    Process.put(:failed_image, nil)
+    Process.put(:storage_failure, nil)
+    assert {:ok, %{"stage" => "ready"}} = Managed.create(instance, args)
+    assert Process.get(:compose_up_count) == 1
+    assert File.read!(instance["env_file"]) == env
+    assert :ok = Registry.remove(id)
   end
 
   defp uuid do
