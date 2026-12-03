@@ -7,15 +7,15 @@ Build with Elixir 1.17 or newer and Erlang/OTP compatible with the build host:
 ```sh
 mix deps.get
 mix test
-scripts/build-release.sh 0.3.0
+scripts/build-release.sh 0.4.0
 ```
 
 The archive and SHA-256 file are written to `dist/`. CI builds the deployable Linux archive on Ubuntu 24.04 amd64; an archive built locally on another distribution is only a packaging smoke check and does not establish target-host ABI compatibility. The installer is `deploy/install-node.sh` and is also included in the archive. The caller pins the installer's SHA-256 as well as the archive's SHA-256, downloads the installer over HTTPS, verifies it, and runs it as root. The one-time token is sent on standard input, never in command arguments:
 
 ```sh
 deploy/install-node.sh --node-id <UUID> \
-  --archive-url https://artifacts.example/delivest-node-0.3.0-linux-amd64.tar.gz \
-  --archive-sha256 <64-hex-digest> --version 0.3.0 \
+  --archive-url https://artifacts.example/delivest-node-0.4.0-linux-amd64.tar.gz \
+  --archive-sha256 <64-hex-digest> --version 0.4.0 \
   --bastion-url https://bastion.example --cert-email ops@example.org
 ```
 

@@ -6,8 +6,10 @@ Requires=delivest-node-router.service
 [Service]
 Type=oneshot
 User=root
+Environment=TMPDIR=/var/lib/delivest-node-router/tmp
 EnvironmentFile=/etc/delivest-node/router-environment
 ExecStart=/usr/bin/python3 /opt/delivest-node/deploy/router.py --renew
 NoNewPrivileges=true
 ProtectSystem=strict
+PrivateTmp=true
 ReadWritePaths=/etc/nginx/conf.d/delivest-node /var/lib/delivest-node-router /var/lib/letsencrypt /var/log/letsencrypt /var/log/nginx /etc/letsencrypt /run/delivest-node

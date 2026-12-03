@@ -49,6 +49,26 @@ defmodule DelivestNode.InfrastructureTest do
     heartbeat = Infrastructure.collect()
     assert heartbeat["renewal"]["error"] == "certbot failed"
     assert heartbeat["checks"]["renewal"] == false
+    assert heartbeat["check_errors"]["renewal"] == "Certificate renewal check failed"
     assert heartbeat["ready"] == false
+  end
+
+  test "certbot temporary-directory failure has a safe reason" do
+    dir = Path.join(System.tmp_dir!(), "node-certbot-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    certbot = Path.join(dir, "certbot")
+    File.write!(certbot, "#!/bin/sh\nprintf 'No usable temporary directory' >&2\nexit 1\n")
+    File.chmod!(certbot, 0o755)
+    original_path = System.get_env("PATH")
+    System.put_env("PATH", dir <> ":" <> original_path)
+
+    on_exit(fn ->
+      System.put_env("PATH", original_path)
+      File.rm_rf!(dir)
+    end)
+
+    heartbeat = Infrastructure.collect()
+    assert heartbeat["checks"]["certbot"] == false
+    assert heartbeat["check_errors"]["certbot"] == "Certbot cannot use a temporary directory"
   end
 end
