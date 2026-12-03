@@ -620,7 +620,7 @@ defmodule DelivestNode.Channel do
     assign(socket, heartbeat_timer: {timer, token})
   end
 
-  defp schedule_mobile_registry(socket, delay \\ 30_000) do
+  defp schedule_mobile_registry(socket, delay \\ :timer.minutes(5)) do
     if socket.assigns.mobile_registry_timer,
       do: Process.cancel_timer(elem(socket.assigns.mobile_registry_timer, 0))
 
