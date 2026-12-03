@@ -106,7 +106,7 @@ defmodule DelivestNode.Compose do
                "-T",
                "server",
                "bin/delivest",
-               "eval",
+               "rpc",
                "Delivest.Release.export_mobile_registry()"
              ],
              timeout_seconds: 5

@@ -49,6 +49,7 @@ defmodule DelivestNode.Channel do
         heartbeat_task: nil,
         heartbeat_timer: nil,
         mobile_registry?: false,
+        mobile_registry_timer: nil,
         mobile_registry_tasks: %{},
         mobile_registry_pending: %{},
         mobile_registry_cache: %{},
@@ -85,8 +86,7 @@ defmodule DelivestNode.Channel do
       |> schedule_heartbeat(0)
 
     Enum.each(Registry.list(), &push_credentials(socket, &1))
-    if mobile?, do: send(self(), :mobile_registry_poll)
-    {:ok, socket}
+    {:ok, if(mobile?, do: schedule_mobile_registry(socket, 0), else: socket)}
   end
 
   def handle_message(
@@ -129,8 +129,7 @@ defmodule DelivestNode.Channel do
           Map.put(socket.assigns.mobile_registry_generations, id, generation)
       )
 
-    send(self(), :mobile_registry_poll)
-    {:ok, socket}
+    {:ok, schedule_mobile_registry(socket, 0)}
   end
 
   @impl Slipstream
@@ -281,7 +280,12 @@ defmodule DelivestNode.Channel do
 
   def handle_info({:heartbeat, _stale}, socket), do: {:noreply, socket}
 
-  def handle_info(:mobile_registry_poll, socket) do
+  def handle_info(
+        {:mobile_registry_poll, token},
+        %{assigns: %{mobile_registry_timer: {_timer, token}}} = socket
+      ) do
+    socket = assign(socket, mobile_registry_timer: nil)
+
     if socket.assigns.connected and socket.assigns.mobile_registry? do
       instances = Registry.list()
       active = Map.new(instances, &{&1["instance_id"], &1["placement_revision"]})
@@ -312,12 +316,14 @@ defmodule DelivestNode.Channel do
           end
         end)
 
-      Process.send_after(self(), :mobile_registry_poll, 30_000)
-      {:noreply, assign(socket, mobile_registry_tasks: tasks, mobile_registry_pending: pending)}
+      socket = assign(socket, mobile_registry_tasks: tasks, mobile_registry_pending: pending)
+      {:noreply, schedule_mobile_registry(socket)}
     else
       {:noreply, socket}
     end
   end
+
+  def handle_info({:mobile_registry_poll, _stale}, socket), do: {:noreply, socket}
 
   def handle_info({ref, {id, placement, {:ok, registry}}}, socket) do
     case Enum.find(socket.assigns.mobile_registry_tasks, fn {_id, task} -> task.ref == ref end) do
@@ -612,6 +618,15 @@ defmodule DelivestNode.Channel do
     token = make_ref()
     timer = Process.send_after(self(), {:heartbeat, token}, delay)
     assign(socket, heartbeat_timer: {timer, token})
+  end
+
+  defp schedule_mobile_registry(socket, delay \\ :timer.minutes(5)) do
+    if socket.assigns.mobile_registry_timer,
+      do: Process.cancel_timer(elem(socket.assigns.mobile_registry_timer, 0))
+
+    token = make_ref()
+    timer = Process.send_after(self(), {:mobile_registry_poll, token}, delay)
+    assign(socket, mobile_registry_timer: {timer, token})
   end
 
   defp installed_version(instance) do
