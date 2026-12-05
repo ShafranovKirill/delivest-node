@@ -1,7 +1,7 @@
 defmodule DelivestNode.JournalTest do
   use ExUnit.Case, async: false
 
-  alias DelivestNode.{Journal, Registry}
+  alias DelivestNode.{Channel, Journal, Registry}
 
   defmodule FakeRouter do
     def request(_payload),
@@ -64,6 +64,47 @@ defmodule DelivestNode.JournalTest do
              Journal.claim(%{command | "node_id" => "other"}, context.node, context.server)
 
     refute_received {:docker, _}
+  end
+
+  test "a result saved while disconnected is replayed without starting another task", context do
+    registry = Process.whereis(Registry)
+    previous = Registry.list(registry)
+    instance = Registry.get(context.id, context.server) |> elem(1)
+
+    assert {:ok, _} = Registry.put(instance, registry)
+
+    on_exit(fn ->
+      unless Enum.any?(previous, &(&1["instance_id"] == context.id)),
+        do: Registry.remove(context.id, registry)
+    end)
+
+    command = command(context)
+    assert {:new, path, _} = Journal.claim(command, context.node)
+    ref = make_ref()
+    id = command["operation_id"]
+    topic = "node:" <> context.node
+    output = %{"status" => "stopped"}
+
+    socket =
+      Slipstream.new_socket()
+      |> Slipstream.Socket.assign(
+        topic: topic,
+        node_id: context.node,
+        connected: false,
+        busy: %{id: id, action: command["action"], path: path, task: %{ref: ref}}
+      )
+
+    assert {:noreply, socket} = Channel.handle_info({ref, {:ok, output}}, socket)
+    assert socket.assigns.busy == nil
+
+    assert {:ok, %{"operation_id" => ^id, "status" => "ok", "result" => ^output}} =
+             Journal.result(id)
+
+    socket = Slipstream.Socket.assign(socket, connected: true)
+    assert {:ok, ^socket} = Channel.handle_message(topic, "command", command, socket)
+
+    assert {:ok, %{"operation_id" => ^id, "status" => "ok", "result" => ^output}} =
+             Journal.result(id)
   end
 
   test "an interrupted stop becomes unknown when the actual state cannot prove completion",

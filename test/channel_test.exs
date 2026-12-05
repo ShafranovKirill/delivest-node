@@ -9,6 +9,14 @@ defmodule DelivestNode.ChannelTest do
              "wss://example.org/base/node/websocket"
   end
 
+  test "an already delivered mobile registry tick cannot replace the current timer" do
+    old_token = make_ref()
+    socket = %{assigns: %{mobile_registry_timer: {make_ref(), make_ref()}}}
+
+    assert {:noreply, ^socket} =
+             DelivestNode.Channel.handle_info({:mobile_registry_poll, old_token}, socket)
+  end
+
   test "local registry export distinguishes confirmed empty data from a failed read" do
     previous = Application.get_env(:delivest_node, :runner)
     Application.put_env(:delivest_node, :runner, DelivestNode.FakeRunner)
@@ -45,6 +53,20 @@ defmodule DelivestNode.ChannelTest do
 
     assert {:ok, %{"registry_revision" => 2, "applications" => []}} =
              DelivestNode.Compose.mobile_registry(instance)
+
+    assert_received {:docker, args}
+    assert "config" in args
+    assert_received {:docker, args}
+
+    assert Enum.take(args, -6) ==
+             [
+               "exec",
+               "-T",
+               "server",
+               "bin/delivest",
+               "rpc",
+               "Delivest.Release.export_mobile_registry()"
+             ]
 
     Process.put(:docker_replies, [config, {"failed", 1}])
     assert {:error, :registry_unavailable} = DelivestNode.Compose.mobile_registry(instance)
