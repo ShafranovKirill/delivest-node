@@ -1,7 +1,7 @@
 defmodule DelivestNode.JournalTest do
   use ExUnit.Case, async: false
 
-  alias DelivestNode.{Journal, Registry}
+  alias DelivestNode.{Channel, Journal, Registry, Store}
 
   defmodule FakeRouter do
     def request(_payload),
@@ -73,6 +73,68 @@ defmodule DelivestNode.JournalTest do
     Process.put(:docker_reply, {"broken", 1})
     assert {:unknown, %{"reason" => _}} = Journal.claim(command, context.node, context.server)
     assert_received {:docker, _}
+  end
+
+  test "an update rejected at preflight is saved as a terminal error", context do
+    command = update_command(context)
+    assert {:new, path, _} = Journal.claim(command, context.node, context.server)
+    ref = make_ref()
+    id = command["operation_id"]
+
+    output = %{
+      "stage" => "preflight",
+      "reason" => "release package requires installed version 1.2.2"
+    }
+
+    socket =
+      Slipstream.new_socket()
+      |> Slipstream.Socket.assign(
+        topic: "node:" <> context.node,
+        node_id: context.node,
+        connected: false,
+        busy: %{id: id, action: command["action"], path: path, task: %{ref: ref}}
+      )
+
+    assert {:noreply, _socket} = Channel.handle_info({ref, {:error, output}}, socket)
+    assert {:complete, "error", ^output} = Journal.claim(command, context.node, context.server)
+  end
+
+  test "legacy unknown preflight rejection closes on replay when no update checkpoint exists",
+       context do
+    command = update_command(context)
+    assert {:new, path, _} = Journal.claim(command, context.node, context.server)
+
+    result = %{
+      "stage" => "preflight",
+      "reason" => "release package or migration compatibility check failed"
+    }
+
+    assert :ok = Journal.finish(path, "unknown", result)
+
+    assert {:complete, "error", ^result} = Journal.claim(command, context.node, context.server)
+
+    assert {:ok, %{"status" => "error", "result" => ^result}} =
+             Journal.result(command["operation_id"])
+
+    refute_received {:docker, _}
+  end
+
+  test "an interrupted migration remains unknown even with a preflight result in the journal",
+       context do
+    command = update_command(context)
+    assert {:new, path, _} = Journal.claim(command, context.node, context.server)
+    assert :ok = Journal.finish(path, "unknown", %{"stage" => "preflight"})
+
+    assert :ok =
+             Store.write(Path.join(context.dir, "updates/#{command["operation_id"]}.json"), %{
+               "stage" => "migrating",
+               "release_sha256" => command["args"]["release_sha256"]
+             })
+
+    assert {:unknown, %{"stage" => "migrating"}} =
+             Journal.claim(command, context.node, context.server)
+
+    assert {:ok, %{"status" => "unknown"}} = Journal.result(command["operation_id"])
   end
 
   test "a previously unknown stop becomes successful when its project is confirmed stopped",
@@ -216,6 +278,19 @@ defmodule DelivestNode.JournalTest do
       "placement_revision" => 1,
       "action" => "stop",
       "args" => %{}
+    }
+  end
+
+  defp update_command(context) do
+    %{
+      command(context)
+      | "action" => "instance_update",
+        "args" => %{
+          "release_version" => "1.2.3",
+          "release_url" =>
+            "https://github.com/ShafranovKirill/delivest/releases/download/v1.2.3/delivest-deploy-1.2.3.tar.gz",
+          "release_sha256" => String.duplicate("d", 64)
+        }
     }
   end
 end
