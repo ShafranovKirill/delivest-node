@@ -229,6 +229,12 @@ defmodule DelivestNode.Journal do
       {:complete, result} ->
         with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
 
+      {:failed, result} ->
+        case finish(path, "error", result) do
+          :ok -> {:complete, "error", result}
+          _ -> {:unknown, result}
+        end
+
       :resume ->
         {:new, path, instance}
 

@@ -572,6 +572,9 @@ defmodule DelivestNode.Channel do
       {"unknown",
        %{"reason" => "Docker action may have changed the project; awaiting reconciliation"}}
 
+  defp outcome({:error, %{"stage" => "preflight"} = result}, "instance_update"),
+    do: {"error", result}
+
   defp outcome({:error, result}, "instance_update"), do: {"unknown", result}
 
   defp outcome({:error, result}, _action), do: {"error", result}
