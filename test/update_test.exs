@@ -188,11 +188,33 @@ defmodule DelivestNode.UpdateTest do
         | "compatibility" => "incompatible"
       })
 
-    assert {:error, %{"stage" => "preflight"}} =
+    assert {:error,
+            %{
+              "stage" => "preflight",
+              "reason" => "release package has no compatible migration policy"
+            }} =
              Update.run(context.instance, context.args, context.id)
 
     assert File.read!(Path.join(context.dir, "docker-compose.yml")) == "old compose"
     assert File.read!(Path.join(context.dir, ".env")) =~ "DELIVEST_SERVER_IMAGE=old"
+  end
+
+  test "release identifies its required base when the installed version differs", context do
+    :ok =
+      Store.write(Path.join(context.package, "managed-upgrade.json"), %{
+        context.policy
+        | "base_version" => "1.2.1"
+      })
+
+    assert {:error,
+            %{
+              "stage" => "preflight",
+              "reason" => "release package requires installed version 1.2.1"
+            }} =
+             Update.run(context.instance, context.args, context.id)
+
+    refute File.exists?(Path.join(context.dir, "updates/#{context.id}.json"))
+    refute_received :app_stopped
   end
 
   test "interrupted migration stays unknown on repeat", context do
