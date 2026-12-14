@@ -181,6 +181,45 @@ defmodule DelivestNode.UpdateTest do
              Update.run(context.instance, context.args, context.id)
   end
 
+  test "accepts only canonical packages from the stable channel", %{args: args} do
+    assert Update.valid_args?(args)
+
+    for version <- ["1.2.3-rc.1", "1.2.3+build", "1.2", "01.2.3"] do
+      refute Update.valid_args?(%{
+               args
+               | "release_url" => String.replace(args["release_url"], "1.2.3", version),
+                 "release_version" => version
+             })
+    end
+
+    for url <- [
+          String.replace(args["release_url"], "github.com", "github.com:444"),
+          String.replace(args["release_url"], "delivest-deploy-1.2.3", "delivest-deploy-1.2.2"),
+          args["release_url"] <> "?download=1",
+          args["release_url"] <> "#archive"
+        ] do
+      refute Update.valid_args?(%{args | "release_url" => url})
+    end
+
+    refute Update.valid_args?(Map.put(args, "extra", true))
+    refute Update.valid_args?(%{args | "release_sha256" => "bad"})
+  end
+
+  test "rejects a stale package before invoking Docker", %{args: args} = context do
+    version = "1.0.0"
+
+    args = %{
+      args
+      | "release_url" => String.replace(args["release_url"], "1.2.3", version),
+        "release_version" => version
+    }
+
+    assert {:error, %{"stage" => "preflight"}} = Update.run(context.instance, args, context.id)
+    refute_received :app_stopped
+    refute_received :migration_started
+    refute File.exists?(Path.join(context.dir, "updates/#{context.id}.json"))
+  end
+
   test "incompatible migration policy fails before changing Compose or environment", context do
     :ok =
       Store.write(Path.join(context.package, "managed-upgrade.json"), %{

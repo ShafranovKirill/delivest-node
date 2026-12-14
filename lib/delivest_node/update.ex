@@ -10,19 +10,15 @@ defmodule DelivestNode.Update do
   alias DelivestNode.{Compose, Config, Managed, PublicSite, Store}
 
   @sha ~r/\A[0-9a-f]{64}\z/
-  @version ~r/\A[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\z/
+  @version ~r/\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\z/
 
   def valid_args?(
         %{"release_url" => url, "release_sha256" => sha, "release_version" => version} = args
       ) do
-    uri = if is_binary(url), do: URI.parse(url), else: %URI{}
-
     map_size(args) == 3 and is_binary(sha) and Regex.match?(@sha, sha) and
       is_binary(version) and Regex.match?(@version, version) and
-      uri.scheme == "https" and uri.host == "github.com" and is_nil(uri.userinfo) and
-      is_nil(uri.query) and is_nil(uri.fragment) and
-      uri.path ==
-        "/ShafranovKirill/delivest/releases/download/v#{version}/delivest-deploy-#{version}.tar.gz"
+      url ==
+        "https://github.com/ShafranovKirill/delivest/releases/download/v#{version}/delivest-deploy-#{version}.tar.gz"
   end
 
   def valid_args?(_), do: false
@@ -102,7 +98,9 @@ defmodule DelivestNode.Update do
          {:ok, current_sha} <- File.read(Path.join(dir, "release/.package-sha256")),
          true <- source["version"] == reservation["release_version"],
          true <- String.trim(current_sha) == reservation["release_sha256"],
-         true <- source["version"] != args["release_version"],
+         current when is_binary(current) <- source["version"],
+         {:ok, current_version} <- Version.parse(current),
+         :gt <- Version.compare(args["release_version"], current_version),
          {:ok, %{"status" => "running"}} <- Compose.status(instance),
          {:ok, current_config} <- Compose.config(instance),
          {:ok, target} <- install_package(instance, args, operation_id),
