@@ -59,6 +59,13 @@ defmodule DelivestNode.Channel do
   end
 
   @impl Slipstream
+  def handle_message(topic, "ping", %{"request_id" => id}, socket)
+      when topic == socket.assigns.topic and socket.assigns.connected and is_binary(id) and
+             byte_size(id) <= 64 do
+    push(socket, topic, "pong", %{"request_id" => id})
+    {:ok, socket}
+  end
+
   def handle_message(topic, event, payload, socket)
       when topic == socket.assigns.topic and
              event in ["mobile_registry_ack", "mobile_registry_reconcile"] do
@@ -114,5 +121,6 @@ defmodule DelivestNode.Channel do
     |> MobileRegistry.disconnected()
   end
 
-  defp join_payload, do: %{"protocol_version" => 1, "capabilities" => ["mobile_registry_v1"]}
+  defp join_payload,
+    do: %{"protocol_version" => 1, "capabilities" => ["mobile_registry_v1", "ping_v1"]}
 end
