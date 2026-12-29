@@ -189,4 +189,116 @@ defmodule DelivestNode.RestartGuardTest do
     assert {:complete, "ok", %{"status" => "stopped"}} =
              Journal.claim(command, command["node_id"], registry)
   end
+
+  test "same instance serializes callers and another instance progresses independently" do
+    parent = self()
+
+    first =
+      Task.async(fn ->
+        RestartGuard.with_lock("one", fn ->
+          send(parent, :one_entered)
+
+          receive do
+            :release -> :ok
+          end
+        end)
+      end)
+
+    assert_receive :one_entered
+
+    second =
+      Task.async(fn -> RestartGuard.with_lock("one", fn -> send(parent, :one_second) end) end)
+
+    other =
+      Task.async(fn -> RestartGuard.with_lock("two", fn -> send(parent, :two_entered) end) end)
+
+    assert_receive :two_entered, 1000
+    refute_receive :one_second, 100
+    send(first.pid, :release)
+    assert :ok = Task.await(first)
+    assert_receive :one_second, 3000
+    Task.await(second)
+    Task.await(other)
+  end
+
+  test "a dead lock owner releases the instance" do
+    parent = self()
+
+    owner =
+      spawn(fn ->
+        RestartGuard.with_lock("dead", fn ->
+          send(parent, :owner_entered)
+          Process.sleep(:infinity)
+        end)
+      end)
+
+    assert_receive :owner_entered
+    ref = Process.monitor(owner)
+    Process.exit(owner, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^owner, :killed}
+    task = Task.async(fn -> RestartGuard.with_lock("dead", fn -> :released end) end)
+    assert :released = Task.await(task, 1000)
+  end
+
+  test "managed stop waits for an observation of the same instance", context do
+    parent = self()
+
+    observer =
+      Task.async(fn ->
+        RestartGuard.with_lock(context.instance["instance_id"], fn ->
+          send(parent, :observation_started)
+
+          receive do
+            :finish_observation -> :ok
+          end
+
+          RestartGuard.observe(context.instance)
+        end)
+      end)
+
+    assert_receive :observation_started
+
+    stopper =
+      Task.async(fn ->
+        services = ~w(gateway server client postgres s3)
+        Process.put(:container_ids, services)
+        Process.put(:container_service, Map.new(services, &{&1, &1}))
+        RestartGuard.stop(context.instance)
+      end)
+
+    stop_ref = stopper.ref
+    refute_receive {^stop_ref, _}, 100
+    send(observer.pid, :finish_observation)
+    assert [] = Task.await(observer, 3000)
+    assert {:ok, %{"status" => "stopped"}} = Task.await(stopper, 3000)
+  end
+
+  test "sliding window expires events at 300 seconds and survives short gaps", context do
+    assert [] = RestartGuard.observe(context.instance, 1000)
+    Process.put(:restart_count, 1)
+    assert [] = RestartGuard.observe(context.instance, 1001)
+    Process.put(:restart_count, 2)
+    assert [] = RestartGuard.observe(context.instance, 1299)
+    Process.put(:restart_count, 3)
+    assert [] = RestartGuard.observe(context.instance, 1301)
+    Process.put(:restart_count, 4)
+
+    assert [%{"service" => "server", "state" => "tripped"}] =
+             RestartGuard.observe(context.instance, 1302)
+  end
+
+  test "long observation gap, revision and container identity do not invent restarts", context do
+    assert [] = RestartGuard.observe(context.instance, 1000)
+    Process.put(:restart_count, 2)
+    assert [] = RestartGuard.observe(context.instance, 1001)
+    Process.put(:restart_count, 30)
+    assert [] = RestartGuard.observe(context.instance, 1400)
+    changed = %{context.instance | "placement_revision" => 2}
+    Process.put(:restart_count, 80)
+    assert [] = RestartGuard.observe(changed, 1401)
+    Process.put(:container_id, "second")
+    Process.put(:restart_count, 200)
+    assert [] = RestartGuard.observe(changed, 1402)
+    refute_received {:restart_policy, "no", _}
+  end
 end
