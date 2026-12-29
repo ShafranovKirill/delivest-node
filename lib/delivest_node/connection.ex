@@ -30,8 +30,8 @@ defmodule DelivestNode.Connection do
             retry(state)
         end
 
-      error ->
-        Logger.warning("Node registration pending: #{inspect(error)}")
+      _error ->
+        Logger.warning("Node registration pending")
         retry(state)
     end
   end
@@ -56,7 +56,7 @@ defmodule DelivestNode.Connection do
   end
 
   defp retry(state, delay \\ 30_000) do
-    Process.send_after(self(), :connect, delay)
+    Process.send_after(self(), :connect, delay + :rand.uniform(3000))
     {:noreply, state}
   end
 end

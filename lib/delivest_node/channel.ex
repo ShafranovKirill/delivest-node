@@ -32,15 +32,14 @@ defmodule DelivestNode.Channel do
         connected: false
       )
       |> Commands.init()
-      |> Heartbeat.init()
       |> MobileRegistry.init()
 
     {:ok,
      connect!(socket,
        uri: socket_uri(Config.get(:bastion_url)),
        headers: [{"x-delivest-node-token", credential}],
-       reconnect_after_msec: [1_000, 2_000, 5_000, 10_000, 30_000],
-       rejoin_after_msec: [1_000, 5_000, 30_000]
+       reconnect_after_msec: jitter([1_000, 2_000, 5_000, 10_000, 30_000]),
+       rejoin_after_msec: jitter([1_000, 5_000, 30_000])
      )}
   end
 
@@ -53,7 +52,7 @@ defmodule DelivestNode.Channel do
     {:ok,
      socket
      |> assign(connected: true)
-     |> Heartbeat.schedule_heartbeat(0)
+     |> Heartbeat.subscribe()
      |> Commands.push_pending_credentials()
      |> MobileRegistry.joined(reply)}
   end
@@ -81,7 +80,7 @@ defmodule DelivestNode.Channel do
   def handle_message(_topic, _event, _payload, socket), do: {:ok, socket}
 
   @impl Slipstream
-  def handle_info({:heartbeat, _} = message, socket), do: Heartbeat.handle_info(message, socket)
+  def handle_info({:sample, payload}, socket), do: Heartbeat.publish(payload, socket)
 
   def handle_info({:mobile_registry_poll, _} = message, socket),
     do: MobileRegistry.handle_info(message, socket)
@@ -89,7 +88,7 @@ defmodule DelivestNode.Channel do
   def handle_info({:domain_progress, _, _} = message, socket),
     do: Commands.handle_info(message, socket)
 
-  def handle_info(:next_command, socket), do: Commands.handle_info(:next_command, socket)
+  def handle_info({:claimed, _, _} = message, socket), do: Commands.handle_info(message, socket)
 
   def handle_info({ref, _} = message, socket) when is_reference(ref),
     do: handle_task(ref, message, socket)
@@ -99,11 +98,9 @@ defmodule DelivestNode.Channel do
 
   def handle_info(_message, socket), do: {:noreply, socket}
 
-  defp handle_task(ref, message, %{assigns: %{busy: %{task: %{ref: ref}}}} = socket),
-    do: Commands.handle_info(message, socket)
-
-  defp handle_task(ref, message, %{assigns: %{heartbeat_task: %{ref: ref}}} = socket),
-    do: Heartbeat.handle_info(message, socket)
+  defp handle_task(ref, message, %{assigns: %{running: running}} = socket)
+       when is_map_key(running, ref),
+       do: Commands.handle_info(message, socket)
 
   defp handle_task(_ref, message, socket), do: MobileRegistry.handle_info(message, socket)
 
@@ -120,6 +117,8 @@ defmodule DelivestNode.Channel do
     |> Commands.disconnected()
     |> MobileRegistry.disconnected()
   end
+
+  defp jitter(delays), do: Enum.map(delays, &(&1 + :rand.uniform(div(&1, 4))))
 
   defp join_payload,
     do: %{"protocol_version" => 1, "capabilities" => ["mobile_registry_v1", "ping_v1"]}

@@ -40,7 +40,7 @@ defmodule DelivestNode.Infrastructure do
         {false, "Certbot is not installed"}
 
       _ ->
-        {output, status} = System.cmd("certbot", ["--version"], stderr_to_stdout: true)
+        {output, status} = DelivestNode.Shell.cmd("certbot", ["--version"], timeout_seconds: 2)
 
         cond do
           status == 0 ->
@@ -58,7 +58,7 @@ defmodule DelivestNode.Infrastructure do
   end
 
   defp command?(command, args) do
-    {_output, status} = System.cmd(command, args, stderr_to_stdout: true)
+    {_output, status} = DelivestNode.Shell.cmd(command, args, timeout_seconds: 2)
     status == 0
   rescue
     _ -> false

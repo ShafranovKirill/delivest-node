@@ -4,9 +4,9 @@ defmodule DelivestNode.Compose do
   @services ~w(gateway server client postgres s3)
   @volumes ~w(postgres_prod_data s3_data public_site_state instance_backups)
 
-  def status(instance) do
-    with {:ok, _config} <- configuration(instance),
-         {:ok, output} <- run(instance, ["ps", "--all", "--format", "json"]),
+  def status(instance, opts \\ []) do
+    with {:ok, _config} <- configuration(instance, opts),
+         {:ok, output} <- run(instance, ["ps", "--all", "--format", "json"], opts),
          {:ok, containers} <- decode_ps(output) do
       states = Enum.map(containers, & &1["State"])
       present = Enum.map(containers, & &1["Service"])

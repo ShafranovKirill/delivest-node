@@ -66,7 +66,7 @@ defmodule DelivestNode.JournalTest do
     refute_received {:docker, _}
   end
 
-  test "a result saved while disconnected is replayed without starting another task", context do
+  test "a result saved while disconnected is replayed without repeating the action", context do
     registry = Process.whereis(Registry)
     previous = Registry.list(registry)
     instance = Registry.get(context.id, context.server) |> elem(1)
@@ -80,28 +80,25 @@ defmodule DelivestNode.JournalTest do
 
     command = command(context)
     assert {:new, path, _} = Journal.claim(command, context.node)
-    ref = make_ref()
     id = command["operation_id"]
     topic = "node:" <> context.node
     output = %{"status" => "stopped"}
+    assert {"ok", ^output} = Channel.Commands.finish(path, "stop", {:ok, output})
 
     socket =
       Slipstream.new_socket()
-      |> Slipstream.Socket.assign(
-        topic: topic,
-        node_id: context.node,
-        connected: false,
-        busy: %{id: id, action: command["action"], path: path, task: %{ref: ref}}
-      )
+      |> Slipstream.Socket.assign(topic: topic, node_id: context.node, connected: true)
+      |> Channel.Commands.init()
 
-    assert {:noreply, socket} = Channel.handle_info({ref, {:ok, output}}, socket)
-    assert socket.assigns.busy == nil
+    assert {:ok, socket} = Channel.handle_message(topic, "command", command, socket)
+    [ref] = Map.keys(socket.assigns.running)
+    assert_receive {:claimed, ^id, nil}, 1000
+    assert_receive {^ref, {"ok", ^output}} = message, 1000
 
-    assert {:ok, %{"operation_id" => ^id, "status" => "ok", "result" => ^output}} =
-             Journal.result(id)
+    assert {:noreply, socket} =
+             Channel.handle_info(message, Slipstream.Socket.assign(socket, connected: false))
 
-    socket = Slipstream.Socket.assign(socket, connected: true)
-    assert {:ok, ^socket} = Channel.handle_message(topic, "command", command, socket)
+    assert socket.assigns.running == %{}
 
     assert {:ok, %{"operation_id" => ^id, "status" => "ok", "result" => ^output}} =
              Journal.result(id)
@@ -119,24 +116,13 @@ defmodule DelivestNode.JournalTest do
   test "an update rejected at preflight is saved as a terminal error", context do
     command = update_command(context)
     assert {:new, path, _} = Journal.claim(command, context.node, context.server)
-    ref = make_ref()
-    id = command["operation_id"]
 
     output = %{
       "stage" => "preflight",
       "reason" => "release package requires installed version 1.2.2"
     }
 
-    socket =
-      Slipstream.new_socket()
-      |> Slipstream.Socket.assign(
-        topic: "node:" <> context.node,
-        node_id: context.node,
-        connected: false,
-        busy: %{id: id, action: command["action"], path: path, task: %{ref: ref}}
-      )
-
-    assert {:noreply, _socket} = Channel.handle_info({ref, {:error, output}}, socket)
+    assert {"error", ^output} = Channel.Commands.finish(path, command["action"], {:error, output})
     assert {:complete, "error", ^output} = Journal.claim(command, context.node, context.server)
   end
 

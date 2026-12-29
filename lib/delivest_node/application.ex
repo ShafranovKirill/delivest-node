@@ -6,6 +6,8 @@ defmodule DelivestNode.Application do
       {DelivestNode.Registry, []},
       {Task.Supervisor, name: DelivestNode.TaskSupervisor},
       {Task, &DelivestNode.Backup.recover_interrupted/0},
+      {DelivestNode.Channel.Heartbeat, []},
+      {DelivestNode.Watchdog, []},
       {DelivestNode.Connection, []}
     ]
 
