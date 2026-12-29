@@ -10,19 +10,15 @@ defmodule DelivestNode.Update do
   alias DelivestNode.{Compose, Config, Managed, PublicSite, Store}
 
   @sha ~r/\A[0-9a-f]{64}\z/
-  @version ~r/\A[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?\z/
+  @version ~r/\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\z/
 
   def valid_args?(
         %{"release_url" => url, "release_sha256" => sha, "release_version" => version} = args
       ) do
-    uri = if is_binary(url), do: URI.parse(url), else: %URI{}
-
     map_size(args) == 3 and is_binary(sha) and Regex.match?(@sha, sha) and
       is_binary(version) and Regex.match?(@version, version) and
-      uri.scheme == "https" and uri.host == "github.com" and is_nil(uri.userinfo) and
-      is_nil(uri.query) and is_nil(uri.fragment) and
-      uri.path ==
-        "/ShafranovKirill/delivest/releases/download/v#{version}/delivest-deploy-#{version}.tar.gz"
+      url ==
+        "https://github.com/ShafranovKirill/delivest/releases/download/v#{version}/delivest-deploy-#{version}.tar.gz"
   end
 
   def valid_args?(_), do: false
@@ -39,16 +35,16 @@ defmodule DelivestNode.Update do
   end
 
   def reconcile(instance, args, operation_path) do
-    expected_sha = args["release_sha256"]
-
-    with {:ok, %{"operation_id" => operation_id}} <- Store.read(operation_path, nil) do
-      reconcile_checkpoint(instance, args, operation_id, expected_sha)
+    with {:ok, %{"operation_id" => _} = operation} <- Store.read(operation_path, nil) do
+      reconcile_checkpoint(instance, args, operation)
     else
       _ -> {:unknown, %{"reason" => "operation journal is invalid", "stage" => "unknown"}}
     end
   end
 
-  defp reconcile_checkpoint(instance, args, operation_id, expected_sha) do
+  defp reconcile_checkpoint(instance, args, %{"operation_id" => operation_id} = operation) do
+    expected_sha = args["release_sha256"]
+
     case Store.read(checkpoint_path(instance, operation_id), nil) do
       {:ok, %{"stage" => "ready", "release_sha256" => ^expected_sha}} ->
         if complete?(instance, args),
@@ -64,7 +60,13 @@ defmodule DelivestNode.Update do
         {:unknown, %{"reason" => "migration outcome needs inspection", "stage" => "migrating"}}
 
       {:ok, nil} ->
-        :resume
+        case operation do
+          %{"status" => "unknown", "result" => %{"stage" => "preflight"} = result} ->
+            {:failed, result}
+
+          _ ->
+            :resume
+        end
 
       _ ->
         {:unknown, %{"reason" => "release update checkpoint is invalid", "stage" => "unknown"}}
@@ -96,13 +98,15 @@ defmodule DelivestNode.Update do
          {:ok, current_sha} <- File.read(Path.join(dir, "release/.package-sha256")),
          true <- source["version"] == reservation["release_version"],
          true <- String.trim(current_sha) == reservation["release_sha256"],
-         true <- source["version"] != args["release_version"],
+         current when is_binary(current) <- source["version"],
+         {:ok, current_version} <- Version.parse(current),
+         :gt <- Version.compare(args["release_version"], current_version),
          {:ok, %{"status" => "running"}} <- Compose.status(instance),
          {:ok, current_config} <- Compose.config(instance),
          {:ok, target} <- install_package(instance, args, operation_id),
          {:ok, policy} <- Store.read(Path.join(target, "managed-upgrade.json"), nil),
          {:ok, manifest} <- Store.read(Path.join(target, "release-manifest.json"), nil),
-         true <- policy_valid?(policy, source, manifest),
+         :ok <- validate_policy(policy, source, manifest),
          {:ok, candidate_config} <- candidate_configuration(instance, target, manifest),
          true <- stateful_safe?(current_config, candidate_config, manifest),
          :ok <- pull_images(manifest),
@@ -116,16 +120,12 @@ defmodule DelivestNode.Update do
            }) do
       Store.read(path, nil)
     else
-      _ ->
-        {:error,
-         %{
-           "reason" => "release package or migration compatibility check failed",
-           "stage" => "preflight"
-         }}
+      {:policy_error, reason} -> preflight_error(reason)
+      _ -> preflight_error("release package or migration compatibility check failed")
     end
   end
 
-  defp policy_valid?(
+  defp validate_policy(
          %{
            "base_version" => version,
            "base_server_sha" => source_sha,
@@ -135,11 +135,31 @@ defmodule DelivestNode.Update do
          source,
          target
        ) do
-    version == source["version"] and source_sha == source["gitlinks"]["server"] and
-      target_sha == target["gitlinks"]["server"]
+    cond do
+      target_sha != target["gitlinks"]["server"] ->
+        {:policy_error, "release package migration policy does not match the target server"}
+
+      version != source["version"] ->
+        {:policy_error, base_version_error(version)}
+
+      source_sha != source["gitlinks"]["server"] ->
+        {:policy_error, "installed server does not match the release package migration base"}
+
+      true ->
+        :ok
+    end
   end
 
-  defp policy_valid?(_, _, _), do: false
+  defp validate_policy(_, _, _),
+    do: {:policy_error, "release package has no compatible migration policy"}
+
+  defp base_version_error(version) do
+    if is_binary(version) and byte_size(version) <= 64 and Regex.match?(@version, version),
+      do: "release package requires installed version #{version}",
+      else: "installed version does not match the release package migration base"
+  end
+
+  defp preflight_error(reason), do: {:error, %{"reason" => reason, "stage" => "preflight"}}
 
   defp candidate_configuration(instance, target, manifest) do
     env_path =
