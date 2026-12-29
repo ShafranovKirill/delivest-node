@@ -6,12 +6,15 @@ Requires=docker.service
 
 [Service]
 Type=exec
+UMask=0077
+ExecStartPre=/usr/bin/python3 -B /opt/delivest-node/deploy/host_check.py --epmd
 User=delivest-node
 Group=delivest-node
 SupplementaryGroups=docker
 WorkingDirectory=/opt/delivest-node
 Environment=DELIVEST_NODE_STATE_DIR=/var/lib/delivest-node
 Environment=TMPDIR=/var/lib/delivest-node/tmp
+Environment=DOCKER_CONFIG=/var/lib/delivest-node/.docker
 EnvironmentFile=/etc/delivest-node/environment
 ExecStart=/opt/delivest-node/bin/delivest_node start
 Restart=always
