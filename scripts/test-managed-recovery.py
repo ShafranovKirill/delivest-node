@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -122,6 +123,27 @@ volumes:
     ))
 
 
+def application(db, image, migrate=False):
+    # Share only the isolated PostgreSQL loopback. Never migrate the restored DB.
+    opts = ["run", "--pull", "never", "--network", "container:" + db,
+            "-e", "DATABASE_URL=postgres://postgres:stage4-test@127.0.0.1/drill",
+            "-e", "SECRET_KEY_BASE=" + "synthetic" * 10, "-e", "PHX_SERVER=true",
+            "-e", "S3_ACCESS_KEY=test", "-e", "S3_SECRET_KEY=test",
+            "-e", "S3_HOST=127.0.0.1", "-e", "ERL_FLAGS=+S 2:2"]
+    if migrate:
+        docker(*opts, "--rm", image, "bin/delivest", "eval", "Delivest.Release.migrate")
+        return
+    name = db + "-app"
+    docker(*opts, "-d", "--name", name, image, "bin/delivest", "start")
+    try:
+        def ready():
+            body = docker("exec", db, "wget", "-T", "2", "-qO-", "http://127.0.0.1:4000/ready", check=False)
+            return body and json.loads(body).get("checks") == {"database": "ok", "migrations": "ok"}
+        wait(ready)
+    finally:
+        remove_container(name)
+
+
 def drill(directory):
     backup = load_helper("backup-instance")
     backup_database = load_helper("backup-database")
@@ -153,10 +175,14 @@ def drill(directory):
                        env={**os.environ, "COMPOSE_PROJECT_NAME": source}, check=True)
         wait_pg(source)
         start_pg(sibling, sibling_volumes["postgres_prod_data"], backup.HELPER_IMAGE)
-        sql(source, "create table schema_migrations(version bigint); "
-                    "insert into schema_migrations values (20261128000000); "
-                    "create table orders(id int primary key, media text); "
-                    "insert into orders values (42, 'photo.png')")
+        image = os.environ.get("DRILL_SERVER_IMAGE")
+        if image:
+            application(source, image, migrate=True)
+        else:
+            sql(source, "create table schema_migrations(version bigint); "
+                        "insert into schema_migrations values (20261128000000)")
+        sql(source, "create table drill_orders(id int primary key, media text); "
+                    "insert into drill_orders values (42, 'photo.png')")
         sql(sibling, "create table orders(id int primary key); insert into orders values (7)")
         endpoint = start_s3(source + "-s3", volumes["s3_data"], s3_config)
         wait(lambda: aws(endpoint, "list-buckets", check=False))
@@ -174,7 +200,7 @@ def drill(directory):
         logical_dump = directory / "database.dump"
         database_metadata = backup_database.capture(instance, logical_dump)
         assert database_metadata["size"] == logical_dump.stat().st_size
-        assert sql(source, "select id from orders") == "42"
+        assert sql(source, "select id from drill_orders") == "42"
         capture_started = time.monotonic()
         docker("stop", source, source + "-s3")
         archive = directory / "backup" / "snapshot.tar.gz"
@@ -184,12 +210,16 @@ def drill(directory):
         remove_container(source + "-s3")
         docker("volume", "rm", *volumes.values())
         volumes = {}
+        damaged = directory / "damaged.tar.gz"
+        shutil.copyfile(archive, damaged)
+        with damaged.open("r+b") as output:
+            output.truncate(damaged.stat().st_size - 1)
         try:
-            restore.restore(archive, "0" * 64, directory / "corrupt")
+            restore.restore(damaged, saved["sha256"], directory / "corrupt")
         except ValueError as error:
             assert str(error) == "snapshot checksum mismatch"
         else:
-            raise AssertionError("incorrect archive digest accepted")
+            raise AssertionError("damaged archive accepted")
         assert not (directory / "corrupt").exists()
 
         verifier = ROOT / "priv/verify-recovery-drill.py"
@@ -232,13 +262,13 @@ def drill(directory):
         assert result["captured_at"] == saved["captured_at"]
         assert result["release_version"] == saved["release_version"]
         start_pg(target, recovered["postgres_prod_data"], backup.HELPER_IMAGE)
-        object_key = sql(target, "select media from orders where id = 42")
+        object_key = sql(target, "select media from drill_orders where id = 42")
         docker("exec", target, "createdb", "-U", "postgres", "logical_drill")
         with logical_dump.open("rb") as contents:
             subprocess.run(["docker", "exec", "-i", target, "pg_restore", "-U", "postgres",
                             "--exit-on-error", "-d", "logical_drill"], stdin=contents, check=True)
         logical_order = docker("exec", target, "psql", "-U", "postgres", "-d", "logical_drill",
-                               "-Atc", "select id from orders")
+                               "-Atc", "select id from drill_orders")
         assert logical_order == "42"
         endpoint = start_s3(target + "-s3", recovered["s3_data"], s3_config)
         wait(lambda: aws(endpoint, "list-buckets", check=False))
@@ -247,8 +277,10 @@ def drill(directory):
                          object_key, str(restored_media), check=False))
         assert hashlib.sha256(restored_media.read_bytes()).digest() == hashlib.sha256(media.read_bytes()).digest()
         assert sql(sibling, "select id from orders") == "7"
-        print(json.dumps({"verified_order": 42, "media_verified": True, "neighbor_available": True,
-                          "source_removed_before_restore": True, "wrong_checksum_rejected": True,
+        if image:
+            application(target, image)
+        print(json.dumps({"application_ready": True if image else None, "verified_order": 42, "media_verified": True, "neighbor_available": True,
+                          "source_removed_before_restore": True, "wrong_checksum_rejected": True, "damaged_archive_rejected": True,
                           "online_postgres_dump_restored": True, "transfer_staged": True,
                           "capture_seconds": capture_seconds,
                           "recovery_seconds": round(time.monotonic() - recovery_started, 2),
