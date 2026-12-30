@@ -181,11 +181,11 @@ defmodule DelivestNode.Journal do
   end
 
   defp reconcile(path, "instance_create", instance, args) do
-    case Managed.stage(instance) do
-      "initializing" ->
-        {:unknown, %{"reason" => "managed setup may have applied; inspect before retrying"}}
+    case Managed.Recovery.replay_decision(Managed.stage(instance)) do
+      :unknown ->
+        {:unknown, %{"reason" => "managed operation may have applied; inspect before retrying"}}
 
-      "ready" ->
+      :complete ->
         result = %{
           "stage" => "ready",
           "instance_id" => instance["instance_id"],

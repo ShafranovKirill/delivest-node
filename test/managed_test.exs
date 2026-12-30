@@ -81,6 +81,14 @@ defmodule DelivestNode.ManagedTest do
     assert {:unknown, %{"reason" => _}} = Journal.claim(command, @node, context.registry)
   end
 
+  test "only pre-setup installation stages can replay automatically" do
+    assert DelivestNode.Managed.Recovery.replay_decision("started") == :resume
+
+    for stage <- ~w(starting initializing initialized routes_prepared cleaned) do
+      assert DelivestNode.Managed.Recovery.replay_decision(stage) == :unknown
+    end
+  end
+
   defp command(id, args) do
     %{
       "protocol_version" => 1,

@@ -5,18 +5,7 @@ defmodule DelivestNode.Backup do
 
   @uuid ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
 
-  def valid_upload_url?(url, id) when is_binary(url) and is_binary(id) do
-    uri = URI.parse(url)
-    bastion = Config.get(:bastion_url) |> to_string() |> URI.parse()
-
-    uri.scheme in ["https", "http"] and is_binary(uri.host) and
-      (uri.scheme == "https" or uri.host in ["localhost", "127.0.0.1", "::1"]) and
-      {uri.scheme, uri.host, uri.port} == {bastion.scheme, bastion.host, bastion.port} and
-      is_nil(uri.userinfo) and is_nil(uri.fragment) and is_nil(uri.query) and
-      uri.path == "/agent/backups/snapshots/#{id}" and safe_curl_value?(url)
-  end
-
-  def valid_upload_url?(_, _), do: false
+  def valid_upload_url?(url, id), do: __MODULE__.Input.valid_upload_url?(url, id)
 
   def run_database(
         instance,
@@ -297,20 +286,7 @@ defmodule DelivestNode.Backup do
          true <-
            instance_id == instance["instance_id"] and name == instance["project_name"] and
              checkpoint["placement_revision"] == instance["placement_revision"] do
-      case checkpoint do
-        %{"stage" => "uploaded", "metadata" => metadata} ->
-          {:complete, Map.merge(metadata, %{"backup_id" => id, "status" => "uploaded"})}
-
-        %{"stage" => stage, "before_state" => "running"}
-        when stage in ~w(stop_pending stopped) ->
-          case Compose.status(instance) do
-            {:ok, %{"status" => "running"}} -> :resume
-            _ -> {:error, "interrupted snapshot requires project state inspection"}
-          end
-
-        _ ->
-          :resume
-      end
+      __MODULE__.Recovery.reconcile(instance, id, checkpoint)
     else
       _ -> :resume
     end

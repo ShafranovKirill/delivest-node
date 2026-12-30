@@ -9,19 +9,9 @@ defmodule DelivestNode.Update do
 
   alias DelivestNode.{Compose, Config, Managed, PublicSite, Store}
 
-  @sha ~r/\A[0-9a-f]{64}\z/
   @version ~r/\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\z/
 
-  def valid_args?(
-        %{"release_url" => url, "release_sha256" => sha, "release_version" => version} = args
-      ) do
-    map_size(args) == 3 and is_binary(sha) and Regex.match?(@sha, sha) and
-      is_binary(version) and Regex.match?(@version, version) and
-      url ==
-        "https://github.com/ShafranovKirill/delivest/releases/download/v#{version}/delivest-deploy-#{version}.tar.gz"
-  end
-
-  def valid_args?(_), do: false
+  def valid_args?(args), do: __MODULE__.Input.valid_args?(args)
 
   def run(instance, args, operation_id, progress \\ fn _ -> :ok end) do
     with true <- valid_args?(args),
@@ -53,15 +43,8 @@ defmodule DelivestNode.Update do
             {:unknown, %{"reason" => "installed release metadata differs", "stage" => "ready"}}
 
       {:ok, %{"stage" => stage, "release_sha256" => ^expected_sha}}
-      when stage in ["prepared", "switched", "migrated"] ->
-        :resume
-
-      {:ok, %{"stage" => "switching", "release_sha256" => ^expected_sha}} ->
-        {:unknown,
-         %{"reason" => "release files may have changed; inspect project", "stage" => "switching"}}
-
-      {:ok, %{"stage" => "migrating"}} ->
-        {:unknown, %{"reason" => "migration outcome needs inspection", "stage" => "migrating"}}
+      when stage in ["prepared", "switched", "migrated", "switching", "migrating"] ->
+        __MODULE__.Recovery.replay_decision(stage)
 
       {:ok, nil} ->
         case operation do
