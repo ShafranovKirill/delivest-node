@@ -9,7 +9,9 @@ defmodule DelivestNode.InfrastructureTest do
     Application.put_env(:delivest_node, :router_renewal_status, path)
 
     on_exit(fn ->
-      Application.put_env(:delivest_node, :router_renewal_status, previous)
+      if is_nil(previous),
+        do: Application.delete_env(:delivest_node, :router_renewal_status),
+        else: Application.put_env(:delivest_node, :router_renewal_status, previous)
       File.rm(path)
     end)
 

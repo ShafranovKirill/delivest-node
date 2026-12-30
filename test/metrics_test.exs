@@ -14,8 +14,8 @@ defmodule DelivestNode.MetricsTest do
     )
 
     on_exit(fn ->
-      Application.put_env(:delivest_node, :runner, old_runner)
-      Application.put_env(:delivest_node, :disk_paths, old_paths)
+      restore(:runner, old_runner)
+      restore(:disk_paths, old_paths)
     end)
 
     {sample, _cpu} = DelivestNode.Metrics.collect()
@@ -36,12 +36,15 @@ defmodule DelivestNode.MetricsTest do
     )
 
     on_exit(fn ->
-      Application.put_env(:delivest_node, :runner, old_runner)
-      Application.put_env(:delivest_node, :disk_paths, old_paths)
+      restore(:runner, old_runner)
+      restore(:disk_paths, old_paths)
     end)
 
     {sample, _cpu} = DelivestNode.Metrics.collect()
     assert_received {:df, ["-Pk", "/valid", "/missing" | _]}
     assert [%{"filesystem" => "/dev/sda1", "free_kb" => 600}] = sample["disks"]
   end
+
+  defp restore(key, nil), do: Application.delete_env(:delivest_node, key)
+  defp restore(key, value), do: Application.put_env(:delivest_node, key, value)
 end
