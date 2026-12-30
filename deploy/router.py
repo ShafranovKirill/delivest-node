@@ -177,6 +177,18 @@ def ban_response(ban):
         "id", "placement_id", "scope", "target", "route", "reason", "source", "expires_at", "state")}
 
 
+def visible_bans(bans):
+    """The same bounded ban list is used for admission and telemetry."""
+    active = [ban_response(ban) for ban in bans.values() if ban["state"] == "active"]
+    visible = []
+    for ban in active:
+        candidate = visible + [ban]
+        if len(candidate) > 20 or len(json.dumps(candidate).encode()) > 4000:
+            break
+        visible = candidate
+    return active, visible
+
+
 def validate_placement(req):
     instance_id, revision = req.get("instance_id"), req.get("placement_revision")
     if not isinstance(instance_id, str) or not UUID_RE.fullmatch(instance_id) or type(revision) is not int:
@@ -250,13 +262,7 @@ def protection_host(req):
                 save_bans(bans)
                 for hostname in {ban["target"] for ban in bans.values()}:
                     refresh_ban_route(hostname, bans)
-            active = [ban_response(ban) for ban in bans.values() if ban["state"] == "active"]
-            visible = []
-            for ban in active:
-                candidate = visible + [ban]
-                if len(candidate) > 20 or len(json.dumps(candidate).encode()) > 4000:
-                    break
-                visible = candidate
+            active, visible = visible_bans(bans)
             return {"ssh": ssh_status(), "http": {"state": "enforce" if HTTP_ENFORCE else "observe",
                     "active_bans": len(active) if HTTP_ENFORCE else 0, "observations": http_observations()},
                     "bans": visible, "bans_truncated": len(visible) < len(active)}
@@ -310,6 +316,8 @@ def apply_ban(req, bans):
             raise RuntimeError("ban ID already has different contents")
         return ban_response(old)
     updated = dict(bans, **{req["ban_id"]: ban})
+    if HTTP_ENFORCE and not any(item["id"] == req["ban_id"] for item in visible_bans(updated)[1]):
+        raise RuntimeError("active ban would exceed telemetry visibility capacity")
     save_bans(updated)
     if HTTP_ENFORCE:
         try:

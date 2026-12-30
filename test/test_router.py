@@ -150,6 +150,44 @@ class RouterTest(unittest.TestCase):
         self.assertTrue(value["bans_truncated"])
         self.assertLess(len(json.dumps({"ok": value}).encode()), 8192)
 
+    def test_visible_bans_helper_limits_count_and_bytes(self):
+        compact = {str(number): {"id": str(number), "state": "active"} for number in range(21)}
+        self.assertEqual(len(router.visible_bans(compact)[1]), 20)
+        long_rows = {str(number): {"id": str(number), "state": "active", "target": "a" * 240}
+                     for number in range(20)}
+        self.assertLess(len(router.visible_bans(long_rows)[1]), 20)
+
+    def test_new_active_ban_must_be_visible_for_manual_revoke(self):
+        router.handle(self.request())
+        first = self.ban_request()
+        old = {}
+        for number in range(20):
+            ban_id = f"{number:08x}-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            old[ban_id] = dict(first, id=ban_id, binding_id=BINDING_A, state="active")
+            old[ban_id].pop("action")
+            old[ban_id].pop("ban_id")
+            old[ban_id].pop("instance_id")
+            old[ban_id].pop("placement_revision")
+        router.save_bans(old)
+        new = dict(first, ban_id="ffffffff-ffff-4fff-8fff-ffffffffffff")
+        with patch.object(router, "HTTP_ENFORCE", True), patch.dict(os.environ, {"DELIVEST_HTTP_PROTECTION_TRUSTED": "1.1.1.1/32"}):
+            with self.assertRaisesRegex(RuntimeError, "visibility capacity"):
+                router.handle(new)
+            self.assertNotIn(new["ban_id"], router.active_bans())
+            # Old state remains readable and revocable, even when it exceeds the new limit.
+            for old_id in old:
+                revoked = router.handle({"action": "protection_http_revoke_v1", "ban_id": old_id,
+                                         "placement_id": INSTANCE_A, "instance_id": INSTANCE_A,
+                                         "placement_revision": 1})
+                self.assertEqual(revoked["state"], "revoked")
+                try:
+                    result = router.handle(new)
+                    break
+                except RuntimeError as exc:
+                    self.assertIn("visibility capacity", str(exc))
+            self.assertEqual(result["state"], "active")
+            self.assertIn(new["ban_id"], [ban["id"] for ban in router.handle({"action": "protection_status_v1"})["bans"]])
+
     def test_two_installations_keep_distinct_routes_and_release_one(self):
         first = self.request()
         second = self.request(hostname="second.example.org", instance=INSTANCE_B, binding=BINDING_B)
