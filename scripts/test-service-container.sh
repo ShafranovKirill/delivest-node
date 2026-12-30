@@ -5,6 +5,14 @@ set -euo pipefail
 mkdir -p /root/.ssh /run/{lock,sshd,delivest-node} /etc/systemd/system /mock
 export LANG=C.UTF-8
 export PATH=/mock:$PATH
+if [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+  mkdir -p /etc/ssl/certs
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -subj '/CN=Delivest isolated test CA' \
+    -keyout /tmp/node-test-ca.key -out /etc/ssl/certs/ca-certificates.crt \
+    >/tmp/node-test-ca.log 2>&1
+fi
+export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 tar -xOf /archive.tar.gz delivest_node/deploy/install-node.sh > /installer
 export NODE_ID=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
 args=(--node-id "$NODE_ID" --version "$1" --archive-url https://local/node
@@ -26,16 +34,56 @@ cat >/mock/systemctl <<'SH'
 #!/bin/bash
 set -eu
 cd /opt/delivest-node || exit 0
+pid_live() {
+  local stat rest state
+  [[ -r /proc/$1/stat ]] || return 1
+  IFS= read -r stat </proc/"$1"/stat || return 1
+  rest=${stat##*) }
+  state=${rest%% *}
+  [[ $state != Z && $state != X ]] && kill -0 "$1" 2>/dev/null
+}
+stop_previous() {
+  local previous deadline
+  [[ -s /run/node.pid ]] || return 0
+  previous=$(cat /run/node.pid)
+  [[ $previous =~ ^[0-9]+$ ]] || { echo 'invalid mock node PID' >&2; return 1; }
+  if pid_live "$previous"; then kill "$previous"; fi
+  deadline=$((SECONDS + 30))
+  while pid_live "$previous"; do
+    if (( SECONDS >= deadline )); then
+      echo "mock node PID $previous did not stop" >&2
+      return 1
+    fi
+    sleep .1
+  done
+  rm -f /run/node.pid
+}
+wait_ready() {
+  local launched=$1 deadline rpc_pid
+  deadline=$((SECONDS + 45))
+  : >/tmp/node-readiness.log
+  while (( SECONDS < deadline )); do
+    if ! pid_live "$launched"; then
+      echo "mock node PID $launched exited before release became ready" >&2
+      echo 'readiness RPC details remain in isolated /tmp/node-readiness.log' >&2
+      return 1
+    fi
+    if rpc_pid=$(timeout 5 runuser -u delivest-node -- /opt/delivest-node/bin/delivest_node pid 2>>/tmp/node-readiness.log) && [[ $rpc_pid == "$launched" ]]; then
+      return 0
+    fi
+    sleep .2
+  done
+  echo "mock node PID $launched did not become ready" >&2
+  echo 'readiness RPC details remain in isolated /tmp/node-readiness.log' >&2
+  return 1
+}
 case "$1 ${2:-}" in
   'show -p') cat /run/node.pid ;;
   'restart delivest-node-router.service')
     chgrp delivest-node /run/delivest-node
     python3 deploy/router.py 9>&- >/tmp/router.log 2>&1 & echo $! >/run/router.pid ;;
   'stop delivest-node.service'|'restart delivest-node.service'|'start delivest-node-router.service')
-    if test -f /run/node.pid; then
-      kill "$(cat /run/node.pid)" 2>/dev/null || true
-      sleep 2
-    fi
+    stop_previous
     if [[ $1 == stop ]]; then
       if test -f /run/router.pid; then kill "$(cat /run/router.pid)"; fi
       exit 0
@@ -54,8 +102,7 @@ case "$1 ${2:-}" in
     export TMPDIR=$state/tmp BASTION_URL=https://localhost
     setpriv --reuid=delivest-node --regid=delivest-node --init-groups bin/delivest_node start 9>&- >/tmp/node.log 2>&1 &
     echo $! >/run/node.pid
-    sleep 1
-    kill -0 "$!" ;;
+    wait_ready "$!" ;;
 esac
 SH
 chmod +x /mock/{curl,apt-get,certbot,systemctl}
