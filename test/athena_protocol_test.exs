@@ -75,6 +75,8 @@ defmodule DelivestNode.AthenaProtocolTest do
                Journal.result(command["operation_id"])
 
       assert %{"operation_id" => id} == @fixture["command_ack"]
+      assert status == "ok"
+      assert saved == result
 
       assert Map.take(
                %{"operation_id" => id, "status" => status, "result" => saved},
@@ -92,12 +94,17 @@ defmodule DelivestNode.AthenaProtocolTest do
       assert drain_docker([]) == []
       GenServer.stop(restarted_registry)
 
-      assert {:error, _} =
+      assert {:error, "operation ID was reused with another target or arguments"} =
                Journal.claim(
-                 put_in(command, ["args", "changed"], true),
+                 %{command | "action" => "start"},
                  command["node_id"],
                  ctx.registry
                )
+
+      assert {:ok, %{"status" => "ok", "result" => ^result}} =
+               Journal.result(command["operation_id"])
+
+      assert drain_docker([]) == []
 
       assert {:error, _} =
                Journal.claim(
