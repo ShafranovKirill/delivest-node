@@ -1,7 +1,7 @@
 defmodule DelivestNode.AthenaProtocolTest do
   use ExUnit.Case, async: false
 
-  alias DelivestNode.{Journal, Registry}
+  alias DelivestNode.{Compose, Journal, Registry}
 
   @fixture Path.join(__DIR__, "fixtures/athena_protocol.json") |> File.read!() |> Jason.decode!()
 
@@ -11,7 +11,9 @@ defmodule DelivestNode.AthenaProtocolTest do
     compose = Path.join(dir, "docker-compose.yml")
     File.write!(compose, "services: {}\n")
     old = Application.get_env(:delivest_node, :state_dir)
+    old_runner = Application.get_env(:delivest_node, :runner)
     Application.put_env(:delivest_node, :state_dir, dir)
+    Application.put_env(:delivest_node, :runner, DelivestNode.FakeRunner)
     registry = start_supervised!({Registry, path: Path.join(dir, "instances.json"), name: nil})
     command = @fixture["command"]
 
@@ -24,6 +26,7 @@ defmodule DelivestNode.AthenaProtocolTest do
 
     on_exit(fn ->
       Application.put_env(:delivest_node, :state_dir, old)
+      Application.put_env(:delivest_node, :runner, old_runner)
       File.rm_rf!(dir)
     end)
 
@@ -40,18 +43,35 @@ defmodule DelivestNode.AthenaProtocolTest do
 
       command = ctx.command
       assert {:new, path, _} = Journal.claim(command, command["node_id"], ctx.registry)
-      # An effect has completed and the socket closes before the ACK reaches Bastion.
-      assert :ok = Journal.finish(path, "ok", %{"status" => "stopped"})
+      {:ok, instance} = Registry.get(command["instance_id"], ctx.registry)
+      services = Map.new(~w(gateway server client postgres s3), fn name ->
+        {name, if(name == "gateway", do: %{"ports" => [%{"published" => 18080, "host_ip" => "127.0.0.1"}]}, else: %{})}
+      end)
+      config = {Jason.encode!(%{"services" => services}), 0}
+      ps = Enum.map(~w(gateway server client postgres s3), &%{"Service" => &1, "State" => "exited"})
+      Process.put(:docker_replies, [config, {"", 0}, config, {Jason.encode!(ps), 0}])
+      assert {:ok, result} = Compose.run_action(instance, "stop")
+      assert :ok = Journal.finish(path, "ok", result)
+      assert Enum.count(drain_docker([]), &("stop" in &1)) == 1
       assert {:ok, %{"status" => "ok"}} = Journal.result(command["operation_id"])
       # Read the durable journal with a fresh registry process, as after a restart.
       {:ok, restarted_registry} = Registry.start_link(path: Path.join(ctx.dir, "instances.json"), name: nil)
       assert {:complete, "ok", %{"status" => "stopped"}} =
                Journal.claim(command, command["node_id"], restarted_registry)
+      assert drain_docker([]) == []
       GenServer.stop(restarted_registry)
       assert {:error, _} = Journal.claim(put_in(command, ["args", "changed"], true), command["node_id"], ctx.registry)
       assert {:error, _} = Journal.claim(%{command | "action" => "unknown_command"}, command["node_id"], ctx.registry)
       assert {:error, _} = Journal.claim(%{command | "protocol_version" => @fixture["unsupported_version"]}, command["node_id"], ctx.registry)
       assert File.exists?(path)
+    end
+  end
+
+  defp drain_docker(acc) do
+    receive do
+      {:docker, args} -> drain_docker([args | acc])
+    after
+      0 -> Enum.reverse(acc)
     end
   end
 end
