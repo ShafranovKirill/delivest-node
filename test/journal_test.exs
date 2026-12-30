@@ -164,6 +164,20 @@ defmodule DelivestNode.JournalTest do
     assert {:ok, %{"status" => "unknown"}} = Journal.result(command["operation_id"])
   end
 
+  test "an interrupted release file switch stays unknown", context do
+    command = update_command(context)
+    assert {:new, _path, _} = Journal.claim(command, context.node, context.server)
+
+    assert :ok =
+             Store.write(Path.join(context.dir, "updates/#{command["operation_id"]}.json"), %{
+               "stage" => "switching",
+               "release_sha256" => command["args"]["release_sha256"]
+             })
+
+    assert {:unknown, %{"stage" => "switching"}} =
+             Journal.claim(command, context.node, context.server)
+  end
+
   test "a previously unknown stop becomes successful when its project is confirmed stopped",
        context do
     command = command(context)

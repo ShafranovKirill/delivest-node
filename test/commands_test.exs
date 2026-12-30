@@ -191,6 +191,28 @@ defmodule DelivestNode.CommandsTest do
     refute_receive {:docker, _, _}, 50
   end
 
+  test "a conflicting payload with a running operation ID is rejected", context do
+    pid = start_supervised!({Client, %{node: context.node}})
+    topic = "node:" <> context.node
+    connect_and_assert_join(pid, ^topic, %{}, :ok)
+    command = command(context, 31, "status")
+    id = command["operation_id"]
+
+    push(pid, topic, "command", command)
+    assert_receive {:docker, worker, _}, 1_000
+    assert_push(^topic, "command_ack", %{"operation_id" => ^id})
+    assert_push(^topic, "command_progress", %{"operation_id" => ^id})
+
+    push(pid, topic, "command", %{command | "placement_revision" => 2})
+
+    refute_push(^topic, "command_ack", %{"operation_id" => ^id})
+    refute_push(^topic, "command_result", %{"operation_id" => ^id})
+    refute_receive {:docker, _, _}, 50
+    send(worker, {:docker_reply, {"", 1}})
+    assert_push(^topic, "command_result", %{"operation_id" => ^id, "status" => "error"})
+    assert {:ok, %{"status" => "error"}} = Journal.result(id)
+  end
+
   test "stop completes after disconnect and replay does not repeat the effect", context do
     pid = start_supervised!({Client, %{node: context.node}})
     topic = "node:" <> context.node

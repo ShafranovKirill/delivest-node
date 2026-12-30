@@ -303,13 +303,9 @@ defmodule DelivestNode.Backup do
 
         %{"stage" => stage, "before_state" => "running"}
         when stage in ~w(stop_pending stopped) ->
-          case Compose.run_action(instance, "start") do
-            {:ok, _} ->
-              _ = checkpoint(id, instance, checkpoint["operation_id"], "running", "restarted")
-              :resume
-
-            _ ->
-              {:error, "interrupted snapshot left project stopped; restart requires inspection"}
+          case Compose.status(instance) do
+            {:ok, %{"status" => "running"}} -> :resume
+            _ -> {:error, "interrupted snapshot requires project state inspection"}
           end
 
         _ ->

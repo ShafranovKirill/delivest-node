@@ -56,6 +56,10 @@ defmodule DelivestNode.Update do
       when stage in ["prepared", "switched", "migrated"] ->
         :resume
 
+      {:ok, %{"stage" => "switching", "release_sha256" => ^expected_sha}} ->
+        {:unknown,
+         %{"reason" => "release files may have changed; inspect project", "stage" => "switching"}}
+
       {:ok, %{"stage" => "migrating"}} ->
         {:unknown, %{"reason" => "migration outcome needs inspection", "stage" => "migrating"}}
 
@@ -235,6 +239,7 @@ defmodule DelivestNode.Update do
          {:ok, compose} <- File.read(Path.join(target, "docker-compose.yml")),
          {:ok, gateway} <- File.read(Path.join(target, "deploy/nginx/gateway.conf.template")),
          true <- image_variables_present?(env),
+         :ok <- stage(path, "switching", args, progress),
          :ok <- replace_file(Path.join(dir, "docker-compose.yml"), compose),
          :ok <- replace_file(Path.join(dir, "deploy/nginx/gateway.conf.template"), gateway),
          :ok <- replace_file(instance["env_file"], updated_env(env, manifest)),

@@ -5,15 +5,11 @@ defmodule DelivestNode.Channel.Commands do
   import Slipstream.Socket, only: [assign: 2]
 
   alias DelivestNode.{
-    Backup,
-    Compose,
-    Deletion,
-    Domains,
+    CommandHandlers,
     Journal,
     Managed,
     Registry,
-    RestartGuard,
-    Update
+    RestartGuard
   }
 
   def init(socket), do: assign(socket, running: %{}, pending: [])
@@ -46,9 +42,17 @@ defmodule DelivestNode.Channel.Commands do
         push(socket, topic, "command_ack", %{"operation_id" => id})
         {:ok, socket}
 
-      Enum.any?(running, &(&1.payload["operation_id"] == id)) or
-          Enum.any?(pending, &(&1.payload["operation_id"] == id)) ->
-        {:ok, socket}
+      Enum.any?(running ++ pending, &(&1.payload["operation_id"] == id)) ->
+        if Enum.any?(
+             running ++ pending,
+             &(&1.payload["operation_id"] == id and &1.payload != payload)
+           ) do
+          require Logger
+          Logger.warning("Conflicting command payload for operation ID already in progress")
+          {:ok, socket}
+        else
+          {:ok, socket}
+        end
 
       length(pending) >= 16 ->
         {:ok, send_result(socket, id, "error", %{"reason" => "node overloaded"})}
@@ -162,7 +166,7 @@ defmodule DelivestNode.Channel.Commands do
       case Journal.claim(payload, node_id) do
         {:new, path, instance} ->
           send(channel, {:claimed, id, "executing"})
-          finish(path, payload["action"], perform(payload, instance, channel, id))
+          finish(path, payload["action"], CommandHandlers.perform(payload, instance, channel, id))
 
         {:complete, status, result} ->
           send(channel, {:claimed, id, nil})
@@ -178,63 +182,6 @@ defmodule DelivestNode.Channel.Commands do
     after
       require Logger
       Logger.info("Node command wait_ms=#{started - queued} execution_ms=#{now() - started}")
-    end
-  end
-
-  defp perform(payload, instance, channel, id) do
-    case payload["action"] do
-      "instance_create" ->
-        Managed.create(instance, payload["args"], fn stage ->
-          send(channel, {:domain_progress, id, stage})
-        end)
-
-      "instance_cleanup" ->
-        Managed.cleanup(instance, fn stage ->
-          send(channel, {:domain_progress, id, stage})
-        end)
-
-      "backup" ->
-        Backup.run(instance, payload["args"], id, fn stage ->
-          send(channel, {:domain_progress, id, stage})
-        end)
-
-      "backup_database" ->
-        Backup.run_database(instance, payload["args"], id, fn stage ->
-          send(channel, {:domain_progress, id, stage})
-        end)
-
-      "instance_delete" ->
-        Deletion.run(instance, id, fn stage ->
-          send(channel, {:domain_progress, id, stage})
-        end)
-
-      "instance_update" ->
-        Update.run(instance, payload["args"], id, fn stage ->
-          send(channel, {:domain_progress, id, stage})
-        end)
-
-      "start" ->
-        RestartGuard.start(instance)
-
-      "stop" ->
-        RestartGuard.stop(instance)
-
-      "diagnostics" ->
-        Backup.diagnostics(instance)
-
-      action
-      when action in [
-             "domain_prepare",
-             "domain_release",
-             "domain_activate",
-             "domain_rollback"
-           ] ->
-        Domains.run_action(instance, action, payload["args"], fn stage ->
-          send(channel, {:domain_progress, id, stage})
-        end)
-
-      action ->
-        Compose.run_action(instance, action)
     end
   end
 

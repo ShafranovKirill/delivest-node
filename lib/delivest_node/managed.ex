@@ -82,9 +82,11 @@ defmodule DelivestNode.Managed do
          :ok <- ensure_env(instance, args, manifest),
          :ok <- Compose.pull_pinned_images(instance),
          {:ok, _} <- Registry.put(instance),
+         :ok <- checkpoint(dir, "starting", progress),
          {:ok, _} <- Compose.up(instance, "never"),
          :ok <- checkpoint(dir, "started", progress),
          :ok <- wait_for_server(instance, 30),
+         :ok <- checkpoint(dir, "initializing", progress),
          :ok <- setup(instance),
          :ok <- checkpoint(dir, "initialized", progress),
          :ok <- prepare_addresses(instance, args, progress),
@@ -112,7 +114,7 @@ defmodule DelivestNode.Managed do
     with {:ok, %{"stage" => stage}} <-
            Store.read(Path.join(instance["project_dir"], "stage.json"), nil),
          true <-
-           stage in ~w(reserved package_verified started initialized routes_prepared ready cleaned) do
+           stage in ~w(reserved package_verified starting started initializing initialized routes_prepared ready cleaned) do
       stage
     else
       _ -> "absent"

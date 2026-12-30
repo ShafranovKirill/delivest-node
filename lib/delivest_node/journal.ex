@@ -1,6 +1,7 @@
 defmodule DelivestNode.Journal do
   alias DelivestNode.{
     Backup,
+    CommandHandlers,
     Compose,
     Config,
     Deletion,
@@ -11,8 +12,6 @@ defmodule DelivestNode.Journal do
     Store,
     Update
   }
-
-  @actions ~w(status start stop diagnostics backup backup_database domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup instance_delete instance_update)
 
   def claim(command, node_id, registry \\ DelivestNode.Registry) do
     with {:ok, id, instance, action} <- validate(command, node_id, registry) do
@@ -87,7 +86,7 @@ defmodule DelivestNode.Journal do
        when is_binary(id) and is_binary(instance_id) and is_integer(revision) and is_map(args) do
     with true <- id_node == node_id,
          true <- String.match?(id, ~r/\A[0-9a-fA-F-]{36}\z/),
-         true <- action in @actions,
+         true <- action in CommandHandlers.actions(),
          true <- valid_args?(action, args),
          {:ok, instance} <- command_target(action, instance_id, revision, args, registry),
          :ok <- File.mkdir_p(journal_dir()),
@@ -182,18 +181,23 @@ defmodule DelivestNode.Journal do
   end
 
   defp reconcile(path, "instance_create", instance, args) do
-    if Managed.stage(instance) == "ready" do
-      result = %{
-        "stage" => "ready",
-        "instance_id" => instance["instance_id"],
-        "release_version" => args["release_version"],
-        "project_name" => instance["project_name"],
-        "gateway_port" => instance["gateway_port"]
-      }
+    case Managed.stage(instance) do
+      "initializing" ->
+        {:unknown, %{"reason" => "managed setup may have applied; inspect before retrying"}}
 
-      with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
-    else
-      {:new, path, instance}
+      "ready" ->
+        result = %{
+          "stage" => "ready",
+          "instance_id" => instance["instance_id"],
+          "release_version" => args["release_version"],
+          "project_name" => instance["project_name"],
+          "gateway_port" => instance["gateway_port"]
+        }
+
+        with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+
+      _ ->
+        {:new, path, instance}
     end
   end
 
