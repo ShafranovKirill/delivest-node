@@ -66,6 +66,48 @@ defmodule DelivestNode.JournalTest do
     refute_received {:docker, _}
   end
 
+  test "protection replay reconciles one ban and rejects an altered ID", context do
+    args = %{
+      "ban_id" => "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "placement_id" => context.id,
+      "client_ip" => "8.8.8.8",
+      "scope" => "route",
+      "target" => "first.example.org",
+      "route" => "staff_login",
+      "reason" => "login_abuse",
+      "source" => "bastion",
+      "expires_at" => DateTime.utc_now() |> DateTime.add(300, :second) |> DateTime.to_iso8601()
+    }
+
+    command = %{
+      "protocol_version" => 1,
+      "operation_id" => "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "node_id" => context.node,
+      "instance_id" => context.id,
+      "placement_revision" => 1,
+      "action" => "protection_http_apply_v1",
+      "args" => args
+    }
+
+    assert {:new, path, _} = Journal.claim(command, context.node, context.server)
+    Process.put(:router_inspect, {:ok, %{"state" => "active", "matches" => true}})
+
+    assert {:complete, "ok", %{"state" => "active"}} =
+             Journal.claim(command, context.node, context.server)
+
+    assert {:ok, %{"status" => "ok"}} = Journal.result(command["operation_id"])
+
+    assert {:error, _} =
+             Journal.claim(
+               put_in(command, ["args", "client_ip"], "8.8.4.4"),
+               context.node,
+               context.server
+             )
+
+    assert File.exists?(path)
+    Process.delete(:router_inspect)
+  end
+
   test "a result saved while disconnected is replayed without repeating the action", context do
     registry = Process.whereis(Registry)
     previous = Registry.list(registry)

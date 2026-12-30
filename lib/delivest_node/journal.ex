@@ -8,6 +8,7 @@ defmodule DelivestNode.Journal do
     Domains,
     Managed,
     PublicSite,
+    Protection,
     RestartGuard,
     Store,
     Update
@@ -166,6 +167,20 @@ defmodule DelivestNode.Journal do
   defp reconcile(path, "status", instance, _args), do: {:new, path, instance}
 
   defp reconcile(path, "diagnostics", instance, _args), do: {:new, path, instance}
+
+  defp reconcile(path, action, instance, args)
+       when action in ~w(protection_http_apply_v1 protection_http_revoke_v1) do
+    case Protection.reconcile(action, instance, args) do
+      {:complete, result} ->
+        with :ok <- finish(path, "ok", result), do: {:complete, "ok", result}
+
+      :retry ->
+        {:new, path, instance}
+
+      _ ->
+        {:unknown, %{"reason" => "protection state requires inspection"}}
+    end
+  end
 
   defp reconcile(path, action, instance, args) when action in ~w(backup backup_database) do
     case Backup.reconcile(instance, args) do
@@ -333,6 +348,10 @@ defmodule DelivestNode.Journal do
   end
 
   defp valid_args?(action, args) when action in ~w(status start stop diagnostics), do: args == %{}
+
+  defp valid_args?(action, args)
+       when action in ~w(protection_http_apply_v1 protection_http_revoke_v1),
+       do: Protection.valid_args?(action, args)
 
   defp valid_args?(action, args) when action in ~w(backup backup_database) do
     Enum.sort(Map.keys(args)) == ~w(backup_id token upload_url) and

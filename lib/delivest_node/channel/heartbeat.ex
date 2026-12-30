@@ -3,7 +3,16 @@ defmodule DelivestNode.Channel.Heartbeat do
 
   import Slipstream, only: [push: 4]
 
-  alias DelivestNode.{Compose, Config, Infrastructure, Metrics, Registry, RestartGuard}
+  alias DelivestNode.{
+    Compose,
+    Config,
+    Infrastructure,
+    Metrics,
+    Protection,
+    Registry,
+    RestartGuard
+  }
+
   alias DelivestNode.Channel.MobileRegistry
 
   use GenServer
@@ -50,7 +59,7 @@ defmodule DelivestNode.Channel.Heartbeat do
 
   defp now, do: System.monotonic_time(:millisecond)
 
-  def collect(instances, previous_cpu, last, timeout \\ 6000) do
+  def collect(instances, previous_cpu, last, timeout \\ 4000) do
     deadline = now() + 18000
     shared = Config.get(:shared_docker, true)
 
@@ -64,7 +73,7 @@ defmodule DelivestNode.Channel.Heartbeat do
     snapshot =
       if shared, do: DelivestNode.DockerSnapshot.collect(instances), else: {:error, :disabled}
 
-    jobs = [:metrics, :infrastructure | instances]
+    jobs = [:metrics, :infrastructure, :protection | instances]
 
     results =
       Task.Supervisor.async_stream_nolink(
@@ -75,6 +84,7 @@ defmodule DelivestNode.Channel.Heartbeat do
             case job do
               :metrics -> Metrics.collect(previous_cpu)
               :infrastructure -> Infrastructure.collect()
+              :protection -> Protection.status()
               instance -> sample(instance, snapshot, since, force)
             end
           end
@@ -88,7 +98,7 @@ defmodule DelivestNode.Channel.Heartbeat do
         _ -> nil
       end)
 
-    [metrics, infrastructure | samples] = results
+    [metrics, infrastructure, protection | samples] = results
     {metrics, cpu} = metrics || {%{"reason" => "metrics_timeout"}, previous_cpu}
 
     {rows, updated} =
@@ -125,7 +135,9 @@ defmodule DelivestNode.Channel.Heartbeat do
       "sampled_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
       "metrics" =>
         Map.put(
-          Map.put(metrics, "external_calls", DelivestNode.Shell.Stats.snapshot_and_reset()),
+          metrics
+          |> Map.put("external_calls", DelivestNode.Shell.Stats.snapshot_and_reset())
+          |> Map.put("protection", protection || Protection.unavailable()),
           "observations",
           Enum.map(rows, &Map.take(&1, ~w(instance_id placement_revision observation)))
         ),

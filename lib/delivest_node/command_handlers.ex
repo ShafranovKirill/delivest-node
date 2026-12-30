@@ -1,9 +1,18 @@
 defmodule DelivestNode.CommandHandlers do
   @moduledoc "Static dispatch for protocol v1 commands. Every effectful action is explicit."
 
-  alias DelivestNode.{Backup, Compose, Deletion, Domains, Managed, RestartGuard, Update}
+  alias DelivestNode.{
+    Backup,
+    Compose,
+    Deletion,
+    Domains,
+    Managed,
+    Protection,
+    RestartGuard,
+    Update
+  }
 
-  @actions ~w(status start stop diagnostics backup backup_database domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup instance_delete instance_update)
+  @actions ~w(status start stop diagnostics backup backup_database domain_prepare domain_release domain_activate domain_rollback instance_create instance_cleanup instance_delete instance_update protection_http_apply_v1 protection_http_revoke_v1)
   @domain_actions ~w(domain_prepare domain_release domain_activate domain_rollback)
 
   def actions, do: @actions
@@ -44,6 +53,12 @@ defmodule DelivestNode.CommandHandlers do
 
       action when action in @domain_actions ->
         Domains.run_action(instance, action, args, progress)
+
+      "protection_http_apply_v1" ->
+        Protection.apply(instance, args)
+
+      "protection_http_revoke_v1" ->
+        Protection.revoke(instance, args)
 
       _ ->
         {:error, %{"reason" => "unsupported command action"}}

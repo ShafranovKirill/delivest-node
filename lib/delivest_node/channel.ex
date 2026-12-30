@@ -121,5 +121,13 @@ defmodule DelivestNode.Channel do
   defp jitter(delays), do: Enum.map(delays, &(&1 + :rand.uniform(div(&1, 4))))
 
   defp join_payload,
-    do: %{"protocol_version" => 1, "capabilities" => ["mobile_registry_v1", "ping_v1"]}
+    do: %{
+      "protocol_version" => 1,
+      "capabilities" => [
+        "mobile_registry_v1",
+        "ping_v1",
+        "protection_http_apply_v1",
+        "protection_http_revoke_v1"
+      ]
+    }
 end

@@ -6,6 +6,7 @@ import ssl
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -43,6 +44,7 @@ class RouterTest(unittest.TestCase):
             "WEBROOT": self.root / "acme",
             "LOCK": self.root / "router.lock",
             "REGISTRY": self.root / "instances.json",
+            "PROTECTION": self.root / "state/protection.json",
         }.items():
             patcher = patch.object(router, name, path)
             patcher.start()
@@ -70,6 +72,83 @@ class RouterTest(unittest.TestCase):
     def request(self, action="prepare", hostname="first.example.org", instance=INSTANCE_A, binding=BINDING_A):
         return {"action": action, "hostname": hostname, "instance_id": instance,
                 "placement_revision": 1, "binding_id": binding}
+
+    def ban_request(self):
+        return {"action": "protection_http_apply_v1", "ban_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                "placement_id": INSTANCE_A, "instance_id": INSTANCE_A, "placement_revision": 1,
+                "client_ip": "8.8.8.8", "scope": "route", "target": "first.example.org", "route": "staff_login",
+                "reason": "login_abuse", "source": "bastion",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()}
+
+    def test_http_protection_observe_and_isolation(self):
+        router.handle(self.request())
+        router.handle(self.request(hostname="second.example.org", instance=INSTANCE_B, binding=BINDING_B))
+        ban = self.ban_request()
+        self.assertEqual(router.handle(ban)["state"], "observed")
+        self.assertEqual(router.handle(ban)["state"], "observed")
+        self.assertNotIn("deny 8.8.8.8", router.paths("first.example.org")[0].read_text())
+        self.assertEqual(router.handle({"action": "owned_routes", "instance_id": INSTANCE_A, "placement_revision": 1})["count"], 1)
+        with self.assertRaisesRegex(RuntimeError, "different contents"):
+            router.handle(dict(ban, client_ip="8.8.4.4"))
+        with self.assertRaisesRegex(RuntimeError, "another placement"):
+            router.handle({"action": "protection_http_revoke_v1", "ban_id": ban["ban_id"],
+                           "placement_id": INSTANCE_B, "instance_id": INSTANCE_B, "placement_revision": 1})
+
+    def test_http_protection_enforce_and_expiry(self):
+        router.handle(self.request())
+        site, _ = router.paths("first.example.org")
+        with patch.object(router, "HTTP_ENFORCE", True), patch.dict(os.environ, {"DELIVEST_HTTP_PROTECTION_TRUSTED": "1.1.1.1/32"}):
+            ban = self.ban_request()
+            self.assertEqual(router.handle(ban)["state"], "active")
+            config = site.read_text()
+            self.assertIn("location = /staff/auth/log_in { deny 8.8.8.8", config)
+            self.assertNotIn("location = /client/auth/call", config)
+            self.assertNotIn("location / { deny", config)
+            self.assertEqual(router.handle({"action": "protection_http_revoke_v1", "ban_id": ban["ban_id"],
+                                            "placement_id": INSTANCE_A, "instance_id": INSTANCE_A,
+                                            "placement_revision": 1})["state"], "revoked")
+            self.assertNotIn("deny 8.8.8.8", site.read_text())
+            ban = dict(ban, ban_id="dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+            router.handle(ban)
+            bans = router.active_bans()
+            bans[ban["ban_id"]]["expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+            router.save_bans(bans)
+            self.assertEqual(router.handle({"action": "protection_status_v1"})["bans"], [])
+            self.assertNotIn("deny 8.8.8.8", site.read_text())
+
+    def test_http_protection_rejects_bad_addresses_and_trusted_proxy(self):
+        router.handle(self.request())
+        for address in ("127.0.0.1", "8.8.8.8%bad", "8.8.8.8;", "ff02::1"):
+            with self.assertRaises(ValueError):
+                router.handle(dict(self.ban_request(), client_ip=address))
+        with patch.dict(os.environ, {"DELIVEST_HTTP_PROTECTION_TRUSTED": "8.8.8.0/24"}):
+            with self.assertRaises(ValueError):
+                router.handle(self.ban_request())
+
+    def test_http_observation_aggregates_without_ip(self):
+        log = self.root / "access.log"
+        now = datetime.now(timezone.utc).strftime("%d/%b/%Y:%H:%M:%S %z")
+        log.write_text(f'8.8.8.8 - - [{now}] "POST /staff/auth/log_in HTTP/1.1" 403 0 "-" "-"\n'
+                       f'8.8.4.4 - - [{now}] "POST /client/auth/call/abc/confirm HTTP/1.1" 200 0 "-" "-"\n')
+        with patch.object(router, "AUTH_LOG", log):
+            value = router.http_observations()
+        self.assertEqual(value["routes"]["staff_login"], {"observed": 1, "rejected": 1})
+        self.assertEqual(value["routes"]["client_otp"], {"observed": 1, "rejected": 0})
+        self.assertNotIn("8.8.8.8", json.dumps(value))
+
+    def test_protection_status_response_is_bounded(self):
+        expiry = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        long_host = "a" * 63 + "." + "b" * 63 + "." + "c" * 63 + ".example.org"
+        router.save_bans({str(number): {"id": str(number), "placement_id": INSTANCE_A,
+                                       "client_ip": "8.8.8.8", "scope": "route", "target": long_host,
+                                       "route": "staff_login", "reason": "login_abuse", "source": "bastion",
+                                       "expires_at": expiry, "state": "active", "binding_id": BINDING_A}
+                          for number in range(20)})
+        with patch.object(router, "HTTP_ENFORCE", True), patch.object(router, "http_observations", return_value={}):
+            value = router.handle({"action": "protection_status_v1"})
+        self.assertEqual(value["http"]["active_bans"], 20)
+        self.assertTrue(value["bans_truncated"])
+        self.assertLess(len(json.dumps({"ok": value}).encode()), 8192)
 
     def test_two_installations_keep_distinct_routes_and_release_one(self):
         first = self.request()

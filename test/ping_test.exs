@@ -33,7 +33,14 @@ defmodule DelivestNode.PingTest do
     connect_and_assert_join(
       pid,
       "node:test",
-      %{"capabilities" => ["mobile_registry_v1", "ping_v1"]},
+      %{
+        "capabilities" => [
+          "mobile_registry_v1",
+          "ping_v1",
+          "protection_http_apply_v1",
+          "protection_http_revoke_v1"
+        ]
+      },
       :ok
     )
 

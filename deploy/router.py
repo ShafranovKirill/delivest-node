@@ -3,6 +3,7 @@
 
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import pwd
@@ -12,7 +13,7 @@ import ssl
 import subprocess
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -27,6 +28,11 @@ NGINX_CONFIG = Path("/etc/nginx/nginx.conf")
 EMAIL = os.environ.get("DELIVEST_CERT_EMAIL", "")
 HOST_RE = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+PROTECTION = STATE / "protection.json"
+HTTP_ENFORCE = os.environ.get("DELIVEST_HTTP_PROTECTION_ENFORCE") == "1"
+PROTECTED_ROUTES = {"staff_login", "client_otp"}
+BAN_REASONS = {"login_abuse", "otp_abuse", "manual"}
+AUTH_LOG = Path(os.environ.get("DELIVEST_HTTP_PROTECTION_LOG", "/var/log/nginx/access.log"))
 # `nginx -t` writes its pid file before validating the configuration. Ubuntu's
 # config sets an absolute /run/nginx.pid, so the test uses a private copy.
 ROUTE_CHECK_TIMEOUTS = tuple(float(value) for value in os.environ.get(
@@ -150,7 +156,227 @@ def write_atomic(path, content):
     os.replace(tmp, path)
 
 
-def nginx_config(hostname, binding, port, tls):
+def active_bans():
+    value = read_state(PROTECTION)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise RuntimeError("invalid protection state")
+    return value
+
+
+def save_bans(bans):
+    STATE.mkdir(parents=True, exist_ok=True)
+    if len(bans) > 500:
+        raise RuntimeError("protection history capacity reached")
+    write_atomic(PROTECTION, json.dumps(bans, sort_keys=True))
+
+
+def ban_response(ban):
+    return {key: ban.get(key) for key in (
+        "id", "placement_id", "scope", "target", "route", "reason", "source", "expires_at", "state")}
+
+
+def validate_placement(req):
+    instance_id, revision = req.get("instance_id"), req.get("placement_revision")
+    if not isinstance(instance_id, str) or not UUID_RE.fullmatch(instance_id) or type(revision) is not int:
+        raise ValueError("invalid placement")
+    instance = json.loads(REGISTRY.read_text()).get(instance_id)
+    if not isinstance(instance, dict) or instance.get("placement_revision") != revision:
+        raise RuntimeError("stale or unknown placement")
+
+
+def refresh_ban_route(hostname, bans):
+    state = read_state(paths(hostname)[1])
+    if state and state.get("state") == "active":
+        apply(paths(hostname)[0], nginx_config(hostname, state["binding_id"], state["gateway_port"], True, bans))
+
+
+def ssh_status():
+    try:
+        result = subprocess.run(["fail2ban-client", "status", "sshd"], capture_output=True, text=True, timeout=2)
+        if result.returncode:
+            return {"state": "unknown", "active_bans": None}
+        match = re.search(r"Currently banned:\s*(\d+)", result.stdout)
+        return {"state": "enforce", "active_bans": int(match.group(1)) if match else None}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"state": "unknown", "active_bans": None}
+
+
+def http_observations():
+    counts = {key: {"observed": 0, "rejected": 0} for key in PROTECTED_ROUTES}
+    try:
+        with AUTH_LOG.open("rb") as source:
+            source.seek(0, os.SEEK_END)
+            source.seek(max(0, source.tell() - 1_000_000))
+            lines = source.read().decode("utf-8", "replace").splitlines()
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
+        for line in lines:
+            match = re.search(r'\[([^]]+)\] "[A-Z]+ ([^ ?]+)[^\"]*" (\d{3}) ', line)
+            if not match:
+                continue
+            try:
+                at = datetime.strptime(match.group(1), "%d/%b/%Y:%H:%M:%S %z")
+            except ValueError:
+                continue
+            if at < cutoff:
+                continue
+            path = match.group(2)
+            policy = "staff_login" if path == "/staff/auth/log_in" else (
+                "client_otp" if path == "/client/auth/call" or re.fullmatch(r"/client/auth/call/[^/]+/confirm", path) else None)
+            if policy:
+                counts[policy]["observed"] += 1
+                if match.group(3) == "403":
+                    counts[policy]["rejected"] += 1
+        return {"window_seconds": 300, "routes": counts, "sampled_at": datetime.now(timezone.utc).isoformat()}
+    except OSError:
+        return {"window_seconds": 300, "routes": None, "reason": "auth_log_unavailable"}
+
+
+def protection_host(req):
+    for directory in (STATE, SITES, LOCK.parent):
+        directory.mkdir(parents=True, exist_ok=True)
+    with LOCK.open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        bans = active_bans()
+        action = req["action"]
+        if action == "protection_status_v1":
+            if set(req) != {"action"}:
+                raise ValueError("invalid status request")
+            bans = expire_bans(bans)
+            if not HTTP_ENFORCE and any(ban["state"] == "active" for ban in bans.values()):
+                bans = {key: dict(ban, state="observed") if ban["state"] == "active" else ban
+                        for key, ban in bans.items()}
+                save_bans(bans)
+                for hostname in {ban["target"] for ban in bans.values()}:
+                    refresh_ban_route(hostname, bans)
+            active = [ban_response(ban) for ban in bans.values() if ban["state"] == "active"]
+            visible = []
+            for ban in active:
+                candidate = visible + [ban]
+                if len(candidate) > 20 or len(json.dumps(candidate).encode()) > 4000:
+                    break
+                visible = candidate
+            return {"ssh": ssh_status(), "http": {"state": "enforce" if HTTP_ENFORCE else "observe",
+                    "active_bans": len(active) if HTTP_ENFORCE else 0, "observations": http_observations()},
+                    "bans": visible, "bans_truncated": len(visible) < len(active)}
+        validate_placement(req)
+        if action == "protection_http_inspect_v1":
+            minimal = {"action", "ban_id", "instance_id", "placement_revision", "placement_id"}
+            full = minimal | {"client_ip", "scope", "target", "route", "reason", "source", "expires_at"}
+            if set(req) not in (minimal, full) or not UUID_RE.fullmatch(str(req["ban_id"])) or req["placement_id"] != req["instance_id"]:
+                raise ValueError("invalid inspect request")
+            ban = bans.get(req["ban_id"])
+            if ban and ban["placement_id"] != req["instance_id"]:
+                raise RuntimeError("ban belongs to another placement")
+            if not ban:
+                return {"state": "absent"}
+            response = ban_response(ban)
+            if set(req) == full:
+                response["matches"] = all(ban[key] == req[key] for key in
+                                          ("placement_id", "client_ip", "scope", "target", "route", "reason", "source", "expires_at"))
+            return response
+        if action == "protection_http_apply_v1":
+            return apply_ban(req, bans)
+        if action == "protection_http_revoke_v1":
+            return revoke_ban(req, bans)
+    raise ValueError("invalid protection action")
+
+
+def expire_bans(bans):
+    now = datetime.now(timezone.utc)
+    updated = {key: dict(ban, state="expired") if ban["state"] == "active" and
+               datetime.fromisoformat(ban["expires_at"].replace("Z", "+00:00")) <= now
+               else ban for key, ban in bans.items()}
+    if updated != bans:
+        save_bans(updated)
+        for hostname in {bans[key]["target"] for key in bans if updated[key] != bans[key]}:
+            refresh_ban_route(hostname, updated)
+    return updated
+
+
+def apply_ban(req, bans):
+    ban_valid(req)
+    route = read_state(paths(req["target"])[1])
+    if not route or route.get("state") != "active" or route.get("instance_id") != req["instance_id"] or route.get("placement_revision") != req["placement_revision"]:
+        raise RuntimeError("route is not owned by placement")
+    ban = {"id": req["ban_id"], "placement_id": req["placement_id"], "client_ip": req["client_ip"],
+           "scope": req["scope"], "target": req["target"], "route": req["route"],
+           "reason": req["reason"], "source": req["source"], "expires_at": req["expires_at"],
+           "binding_id": route["binding_id"], "state": "active" if HTTP_ENFORCE else "observed"}
+    old = bans.get(req["ban_id"])
+    if old:
+        if old != ban:
+            raise RuntimeError("ban ID already has different contents")
+        return ban_response(old)
+    updated = dict(bans, **{req["ban_id"]: ban})
+    save_bans(updated)
+    if HTTP_ENFORCE:
+        try:
+            refresh_ban_route(req["target"], updated)
+        except Exception:
+            save_bans(bans)
+            raise
+    return ban_response(ban)
+
+
+def revoke_ban(req, bans):
+    if set(req) != {"action", "ban_id", "placement_id", "instance_id", "placement_revision"} or not UUID_RE.fullmatch(str(req["ban_id"])) or req["placement_id"] != req["instance_id"]:
+        raise ValueError("invalid revoke request")
+    ban = bans.get(req["ban_id"])
+    if not ban:
+        return {"state": "absent"}
+    if ban["placement_id"] != req["instance_id"]:
+        raise RuntimeError("ban belongs to another placement")
+    if ban["state"] == "revoked":
+        return ban_response(ban)
+    updated = dict(bans, **{req["ban_id"]: dict(ban, state="revoked")})
+    save_bans(updated)
+    if HTTP_ENFORCE and ban["state"] == "active":
+        try:
+            refresh_ban_route(ban["target"], updated)
+        except Exception:
+            save_bans(bans)
+            raise
+    return ban_response(updated[req["ban_id"]])
+
+
+def ban_valid(req):
+    required = {"action", "ban_id", "placement_id", "client_ip", "scope", "target", "route",
+                "reason", "source", "expires_at", "instance_id", "placement_revision"}
+    if set(req) != required or not UUID_RE.fullmatch(str(req["ban_id"])) or req["placement_id"] != req["instance_id"]:
+        raise ValueError("invalid protection request")
+    if req["scope"] not in ("domain", "route") or not isinstance(req["target"], str) or not HOST_RE.fullmatch(req["target"]):
+        raise ValueError("invalid protection target")
+    if (req["route"] in ("staff_login", "client_otp")) != (req["scope"] == "route") or req["route"] not in ("", "staff_login", "client_otp"):
+        raise ValueError("invalid protected route")
+    if req["reason"] not in BAN_REASONS or req["source"] != "bastion":
+        raise ValueError("invalid protection reason or source")
+    if HTTP_ENFORCE:
+        if not os.environ.get("DELIVEST_HTTP_PROTECTION_TRUSTED", "").strip():
+            raise RuntimeError("trusted and operator addresses must be configured before enforcement")
+        nginx_dump = run("nginx", "-T")
+        if re.search(r"(?m)^\s*(?:real_ip_header|set_real_ip_from)\s+", nginx_dump):
+            raise RuntimeError("real IP proxy chain requires a separate review")
+    try:
+        if type(req["client_ip"]) is not str:
+            raise ValueError("invalid address")
+        address = ipaddress.ip_address(req["client_ip"])
+        if str(address) != req["client_ip"] or getattr(address, "scope_id", None):
+            raise ValueError("noncanonical address")
+        trusted = [ipaddress.ip_network(item.strip(), strict=False) for item in
+                   os.environ.get("DELIVEST_HTTP_PROTECTION_TRUSTED", "").split(",") if item.strip()]
+        if not address.is_global or address.is_multicast or any(address in network for network in trusted):
+            raise ValueError("protected or non-public address")
+        expires = datetime.fromisoformat(req["expires_at"].replace("Z", "+00:00"))
+        seconds = (expires - datetime.now(timezone.utc)).total_seconds()
+        if not 0 < seconds <= 3600:
+            raise ValueError("protection lifetime must be within one hour")
+    except (TypeError, AttributeError) as exc:
+        raise ValueError("invalid protection address or expiry") from exc
+
+
+def nginx_config(hostname, binding, port, tls, bans=None):
     # No untrusted input reaches a directive without validation.
     common = f"location /.well-known/acme-challenge/ {{ root {WEBROOT}; }}\n"
     if not tls:
@@ -163,11 +389,25 @@ def nginx_config(hostname, binding, port, tls):
              "proxy_http_version 1.1;")
     # The Connection value is explicit because base Nginx installations have no map.
     proxy = proxy.replace("$connection_upgrade", '"upgrade"')
+    bans = active_bans() if bans is None else bans
+    owned = [ban for ban in bans.values() if ban["target"] == hostname and
+             ban["binding_id"] == binding and ban["state"] == "active"] if HTTP_ENFORCE else []
+    route_locations = ""
+    for policy, locations in (("staff_login", ("location = /staff/auth/log_in",)),
+                              ("client_otp", ("location = /client/auth/call", "location ~ ^/client/auth/call/[^/]+/confirm$"))):
+        selected = [ban for ban in owned if ban["scope"] == "domain" or ban["route"] == policy]
+        denies = "".join(f'deny {ban["client_ip"]}; ' for ban in selected)
+        if selected:
+            route_locations += "".join(
+            f'{location} {{ {denies}{proxy} proxy_hide_header X-Delivest-Binding-Id; '
+            f'add_header X-Delivest-Binding-Id "{binding}" always; '
+            f'proxy_pass http://127.0.0.1:{port}; }} '
+            for location in locations)
     return (f"server {{ listen 80; server_name {hostname}; {common} "
             "location / { return 308 https://$host$request_uri; } }\n"
             f"server {{ listen 443 ssl http2; server_name {hostname}; "
             f"ssl_certificate {cert}/fullchain.pem; ssl_certificate_key {cert}/privkey.pem; "
-            f"location / {{ {proxy} proxy_hide_header X-Delivest-Binding-Id; "
+            f"{route_locations}location / {{ {proxy} proxy_hide_header X-Delivest-Binding-Id; "
             f"add_header X-Delivest-Binding-Id \"{binding}\" always; "
             f"proxy_pass http://127.0.0.1:{port}; }} }}\n")
 
@@ -311,7 +551,7 @@ def owned_routes(req):
             raise RuntimeError("stale or unknown placement")
         states = {}
         for state_file in STATE.glob("*.json"):
-            if state_file.name == "renewal-status.json":
+            if state_file.name in ("renewal-status.json", "protection.json"):
                 continue
             record = read_state(state_file)
             if not isinstance(record, dict):
@@ -328,6 +568,10 @@ def owned_routes(req):
 def handle(req):
     if req == {"action": "health"}:
         return {"ready": True}
+    if isinstance(req, dict) and req.get("action") in (
+            "protection_status_v1", "protection_http_inspect_v1",
+            "protection_http_apply_v1", "protection_http_revoke_v1"):
+        return protection_host(req)
     if isinstance(req, dict) and req.get("action") == "owned_routes":
         return owned_routes(req)
     hostname, binding = validate(req)
@@ -477,6 +721,17 @@ def serve():
     if os.geteuid() != 0:
         raise RuntimeError("router must run as root")
     SOCKET.parent.mkdir(parents=True, exist_ok=True)
+    STATE.mkdir(parents=True, exist_ok=True)
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK.open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        bans = expire_bans(active_bans())
+        if not HTTP_ENFORCE:
+            bans = {key: dict(ban, state="observed") if ban["state"] == "active" else ban
+                    for key, ban in bans.items()}
+            save_bans(bans)
+        for hostname in {ban["target"] for ban in bans.values()}:
+            refresh_ban_route(hostname, bans)
     SOCKET.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         server.bind(str(SOCKET))
@@ -484,9 +739,16 @@ def serve():
         import grp
         os.chown(SOCKET, 0, grp.getgrnam("delivest-node").gr_gid)
         server.listen(8)
+        server.settimeout(10)
         while True:
-            client, _ = server.accept()
-            serve_client(client)
+            try:
+                client, _ = server.accept()
+                serve_client(client)
+            except socket.timeout:
+                pass
+            with LOCK.open("a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                expire_bans(active_bans())
 
 
 def renew():
@@ -498,7 +760,7 @@ def renew():
         try:
             hosts = []
             for state_file in STATE.glob("*.json"):
-                if state_file.name == "renewal-status.json":
+                if state_file.name in ("renewal-status.json", "protection.json"):
                     continue
                 record = read_state(state_file)
                 if record and record.get("state") in ("active", "redirect"):
