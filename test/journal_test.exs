@@ -66,7 +66,49 @@ defmodule DelivestNode.JournalTest do
     refute_received {:docker, _}
   end
 
-  test "a result saved while disconnected is replayed without starting another task", context do
+  test "protection replay reconciles one ban and rejects an altered ID", context do
+    args = %{
+      "ban_id" => "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "placement_id" => context.id,
+      "client_ip" => "8.8.8.8",
+      "scope" => "route",
+      "target" => "first.example.org",
+      "route" => "staff_login",
+      "reason" => "login_abuse",
+      "source" => "bastion",
+      "expires_at" => DateTime.utc_now() |> DateTime.add(300, :second) |> DateTime.to_iso8601()
+    }
+
+    command = %{
+      "protocol_version" => 1,
+      "operation_id" => "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "node_id" => context.node,
+      "instance_id" => context.id,
+      "placement_revision" => 1,
+      "action" => "protection_http_apply_v1",
+      "args" => args
+    }
+
+    assert {:new, path, _} = Journal.claim(command, context.node, context.server)
+    Process.put(:router_inspect, {:ok, %{"state" => "active", "matches" => true}})
+
+    assert {:complete, "ok", %{"state" => "active"}} =
+             Journal.claim(command, context.node, context.server)
+
+    assert {:ok, %{"status" => "ok"}} = Journal.result(command["operation_id"])
+
+    assert {:error, _} =
+             Journal.claim(
+               put_in(command, ["args", "client_ip"], "8.8.4.4"),
+               context.node,
+               context.server
+             )
+
+    assert File.exists?(path)
+    Process.delete(:router_inspect)
+  end
+
+  test "a result saved while disconnected is replayed without repeating the action", context do
     registry = Process.whereis(Registry)
     previous = Registry.list(registry)
     instance = Registry.get(context.id, context.server) |> elem(1)
@@ -80,28 +122,25 @@ defmodule DelivestNode.JournalTest do
 
     command = command(context)
     assert {:new, path, _} = Journal.claim(command, context.node)
-    ref = make_ref()
     id = command["operation_id"]
     topic = "node:" <> context.node
     output = %{"status" => "stopped"}
+    assert {"ok", ^output} = Channel.Commands.finish(path, "stop", {:ok, output})
 
     socket =
       Slipstream.new_socket()
-      |> Slipstream.Socket.assign(
-        topic: topic,
-        node_id: context.node,
-        connected: false,
-        busy: %{id: id, action: command["action"], path: path, task: %{ref: ref}}
-      )
+      |> Slipstream.Socket.assign(topic: topic, node_id: context.node, connected: true)
+      |> Channel.Commands.init()
 
-    assert {:noreply, socket} = Channel.handle_info({ref, {:ok, output}}, socket)
-    assert socket.assigns.busy == nil
+    assert {:ok, socket} = Channel.handle_message(topic, "command", command, socket)
+    [ref] = Map.keys(socket.assigns.running)
+    assert_receive {:claimed, ^id, nil}, 1000
+    assert_receive {^ref, {"ok", ^output}} = message, 1000
 
-    assert {:ok, %{"operation_id" => ^id, "status" => "ok", "result" => ^output}} =
-             Journal.result(id)
+    assert {:noreply, socket} =
+             Channel.handle_info(message, Slipstream.Socket.assign(socket, connected: false))
 
-    socket = Slipstream.Socket.assign(socket, connected: true)
-    assert {:ok, ^socket} = Channel.handle_message(topic, "command", command, socket)
+    assert socket.assigns.running == %{}
 
     assert {:ok, %{"operation_id" => ^id, "status" => "ok", "result" => ^output}} =
              Journal.result(id)
@@ -119,24 +158,13 @@ defmodule DelivestNode.JournalTest do
   test "an update rejected at preflight is saved as a terminal error", context do
     command = update_command(context)
     assert {:new, path, _} = Journal.claim(command, context.node, context.server)
-    ref = make_ref()
-    id = command["operation_id"]
 
     output = %{
       "stage" => "preflight",
       "reason" => "release package requires installed version 1.2.2"
     }
 
-    socket =
-      Slipstream.new_socket()
-      |> Slipstream.Socket.assign(
-        topic: "node:" <> context.node,
-        node_id: context.node,
-        connected: false,
-        busy: %{id: id, action: command["action"], path: path, task: %{ref: ref}}
-      )
-
-    assert {:noreply, _socket} = Channel.handle_info({ref, {:error, output}}, socket)
+    assert {"error", ^output} = Channel.Commands.finish(path, command["action"], {:error, output})
     assert {:complete, "error", ^output} = Journal.claim(command, context.node, context.server)
   end
 
@@ -176,6 +204,20 @@ defmodule DelivestNode.JournalTest do
              Journal.claim(command, context.node, context.server)
 
     assert {:ok, %{"status" => "unknown"}} = Journal.result(command["operation_id"])
+  end
+
+  test "an interrupted release file switch stays unknown", context do
+    command = update_command(context)
+    assert {:new, _path, _} = Journal.claim(command, context.node, context.server)
+
+    assert :ok =
+             Store.write(Path.join(context.dir, "updates/#{command["operation_id"]}.json"), %{
+               "stage" => "switching",
+               "release_sha256" => command["args"]["release_sha256"]
+             })
+
+    assert {:unknown, %{"stage" => "switching"}} =
+             Journal.claim(command, context.node, context.server)
   end
 
   test "a previously unknown stop becomes successful when its project is confirmed stopped",

@@ -71,6 +71,35 @@ def node_action(root, instance, action):
         raise AssertionError(result.stdout + result.stderr)
 
 
+def offline_observer(root, projects):
+    state = root / "offline"
+    state.mkdir()
+    (state / "instances.json").write_text(json.dumps({p["instance_id"]: p for p in projects}))
+    env = dict(os.environ, DELIVEST_NODE_STATE_DIR=str(state), MIX_ENV="dev")
+    for key in ("BASTION_URL", "DELIVEST_NODE_REGISTRATION_TOKEN"):
+        env.pop(key, None)
+    expression = """
+    alias DelivestNode.{Registry, Watchdog, Channel.Heartbeat}
+    :ok = GenServer.call(Heartbeat, :progress, 30000)
+    for i <- Registry.list() do
+      state = Path.join(i["project_dir"], "restart_guard.json") |> File.read!() |> Jason.decode!()
+      5 = map_size(state)
+    end
+    pid = Process.whereis(Heartbeat)
+    :ok = :sys.suspend(pid)
+    :stalled = Watchdog.check(pid, 100)
+    true = Enum.any?(1..100, fn _ ->
+      Process.sleep(50)
+      new = Process.whereis(Heartbeat)
+      is_pid(new) and new != pid and GenServer.call(new, :progress, 30000) == :ok
+    end)
+    IO.puts("Offline observation and watchdog passed")
+    """
+    result = run("mix", "run", "-e", expression, env=env)
+    assert "Offline observation and watchdog passed" in result.stdout
+    print("Offline observation and watchdog passed")
+
+
 def main():
     run("docker", "info", "--format", "{{.ServerVersion}}")
     run("docker", "image", "inspect", "alpine:latest")
@@ -85,6 +114,8 @@ def main():
             for instance in projects:
                 compose(instance, "up", "--detach", "--pull", "never")
             check(target, "always", True)
+            check(neighbor, "always", True)
+            offline_observer(root, projects)
             check(neighbor, "always", True)
             node_action(root, target, "stop")
             check(target, "no", False)

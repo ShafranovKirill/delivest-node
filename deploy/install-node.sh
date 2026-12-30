@@ -24,8 +24,10 @@ done
 
 [[ $EUID == 0 ]] || die "root access required"
 command -v flock >/dev/null 2>&1 || die "flock is required for installation locking"
-exec 9>/run/lock/delivest-node-install.lock
-flock -n 9 || die "another Node installation is in progress"
+if ((!preflight_only)); then
+  exec 9>/run/lock/delivest-node-install.lock
+  flock -n 9 || die "another Node installation is in progress"
+fi
 [[ $node_id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "invalid node ID"
 [[ $archive_url =~ ^https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9._~/%-]*)?$ ]] || die "HTTPS archive URL required"
 [[ $archive_sha256 =~ ^[0-9a-f]{64}$ ]] || die "invalid archive checksum"
@@ -35,6 +37,12 @@ flock -n 9 || die "another Node installation is in progress"
 printf 'STAGE=preflight\n'
 command -v curl >/dev/null 2>&1 || die "curl is required for bootstrap"
 command -v python3 >/dev/null 2>&1 || die "Python 3 is required for safe archive extraction"
+# Standalone bootstrap runs before the release (and its host_check.py) exists.
+command -v ss >/dev/null || die "iproute2 is required to inspect EPMD"
+epmd=$(ss -H -ltn 'sport = :4369') || die "cannot inspect EPMD"
+if ! awk 'NF && $4 !~ /^(127[.]0[.]0[.]1|\[::1\]):4369$/ {exit 1}' <<<"$epmd"; then
+  die "external EPMD/4369: identify shared users, restrict EPMD to loopback and restart separately"
+fi
 [[ $(uname -m) == x86_64 ]] || die "only amd64 supported"
 . /etc/os-release
 [[ ${ID:-} == ubuntu && ${VERSION_ID:-} == 24.04 ]] || die "only Ubuntu 24.04 supported"
@@ -81,6 +89,18 @@ PY
 [[ -x $work/unpacked/delivest_node/bin/delivest_node ]] || die "archive lacks Node release"
 [[ -f $work/unpacked/delivest_node/deploy/router.py ]] || die "archive lacks routing helper"
 [[ -d $work/unpacked/delivest_node/releases/$version ]] || die "archive version does not match request"
+
+release=$work/unpacked/delivest_node
+[[ -f $release/deploy/host_check.py ]] || die "archive lacks host checks"
+python3 -B "$release/deploy/host_check.py" --epmd
+# Mix normally passes the artifact cookie on the command line. Use OTP's
+# private cookie file instead, rotated for each install, including upgrades.
+launcher=$release/bin/delivest_node
+grep -q -- '--cookie "$RELEASE_COOKIE"' "$launcher" || die "unsupported release launcher"
+sed -i '/^RELEASE_COOKIE=/d; /^export RELEASE_COOKIE/d; s/--cookie "$RELEASE_COOKIE" //g' "$launcher"
+! grep -q 'RELEASE_COOKIE\|--cookie' "$launcher" || die "unexpected release cookie handling"
+rm "$release/releases/COOKIE"
+printf '\nexport HOME="$RELEASE_ROOT/releases"\n' >> "$release/releases/$version/env.sh"
 
 # Release archives are built on other hosts and may carry 0700 directories or a wider
 # umask, while the service owns no file in the release. Root keeps ownership; the
@@ -164,6 +184,9 @@ install -d -m 0750 -o root -g delivest-node /var/lib/delivest-node-router/state
 chgrp delivest-node "$work" "$work/unpacked"
 chmod 0750 "$work" "$work/unpacked"
 normalize_release "$work/unpacked/delivest_node"
+openssl rand -hex 32 > "$release/releases/.erlang.cookie"
+chmod 0400 "$release/releases/.erlang.cookie"
+chown delivest-node:delivest-node "$release/releases/.erlang.cookie"
 probe_release_access "$work/unpacked/delivest_node" ||
   die "the Node service cannot read the unpacked release"
 
@@ -249,6 +272,20 @@ if json.load(open('/var/lib/delivest-node/identity.json'))['node_id'] != sys.arg
 PY
     sed -i '/^DELIVEST_NODE_REGISTRATION_TOKEN=/d' /etc/delivest-node/environment
     systemctl restart delivest-node.service
+    rpc_pid=
+    for _ in $(seq 1 15); do
+      if rpc_pid=$(timeout 5 runuser -u delivest-node -- /opt/delivest-node/bin/delivest_node pid 2>/dev/null); then
+        break
+      fi
+      rpc_pid=
+      sleep 1
+    done
+    pid=$(systemctl show -p MainPID --value delivest-node.service)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || die "Node service did not start"
+    [[ -n $rpc_pid ]] ||
+      die "local RPC unavailable; inspect EPMD and Node service"
+    [[ $rpc_pid == "$pid" ]] || die "unexpected RPC target"
+    python3 -B /opt/delivest-node/deploy/host_check.py --epmd --pid "$pid"
     installed=1
     printf 'STAGE=ready\n'
     exit 0

@@ -1,0 +1,56 @@
+{
+  "protocol_version": 1,
+  "unsupported_version": 2,
+  "nodes": {
+    "0.4.3": {
+      "capabilities": [
+        "mobile_registry_v1"
+      ]
+    },
+    "ping_v1": {
+      "capabilities": [
+        "mobile_registry_v1",
+        "ping_v1"
+      ]
+    }
+  },
+  "bastions": {
+    "before_ping": {
+      "capabilities": [
+        "mobile_registry_v1"
+      ]
+    },
+    "40be123": {
+      "capabilities": [
+        "mobile_registry_v1",
+        "ping_v1"
+      ]
+    }
+  },
+  "required": [],
+  "command": {
+    "protocol_version": 1,
+    "operation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "node_id": "99999999-9999-4999-8999-999999999999",
+    "instance_id": "11111111-1111-4111-8111-111111111111",
+    "placement_revision": 1,
+    "action": "stop",
+    "args": {}
+  },
+  "command_ack": {
+    "operation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+  },
+  "command_result": {
+    "operation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "status": "ok",
+    "result": {
+      "status": "stopped"
+    }
+  },
+  "source_commits": {
+    "node_old": "f05453d",
+    "node_new": "0319e70",
+    "bastion_old": "4ce50f5",
+    "bastion_new": "40be123"
+  }
+}

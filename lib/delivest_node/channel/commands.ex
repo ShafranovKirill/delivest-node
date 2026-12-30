@@ -5,18 +5,14 @@ defmodule DelivestNode.Channel.Commands do
   import Slipstream.Socket, only: [assign: 2]
 
   alias DelivestNode.{
-    Backup,
-    Compose,
-    Deletion,
-    Domains,
+    CommandHandlers,
     Journal,
     Managed,
     Registry,
-    RestartGuard,
-    Update
+    RestartGuard
   }
 
-  def init(socket), do: assign(socket, busy: nil, pending: [])
+  def init(socket), do: assign(socket, running: %{}, pending: [])
   def disconnected(socket), do: assign(socket, pending: [])
 
   def push_pending_credentials(socket) do
@@ -38,169 +34,154 @@ defmodule DelivestNode.Channel.Commands do
       when topic == socket.assigns.topic and socket.assigns.connected do
     id = payload["operation_id"]
 
+    running = Map.values(socket.assigns.running)
+    pending = socket.assigns.pending
+
     cond do
-      socket.assigns.busy && socket.assigns.busy.id == id ->
+      Enum.any?(running, &(&1.payload == payload and &1.acked)) ->
         push(socket, topic, "command_ack", %{"operation_id" => id})
         {:ok, socket}
 
-      socket.assigns.busy ->
-        pending = socket.assigns.pending
+      Enum.any?(running ++ pending, &(&1.payload["operation_id"] == id)) ->
+        if Enum.any?(
+             running ++ pending,
+             &(&1.payload["operation_id"] == id and &1.payload != payload)
+           ) do
+          require Logger
+          Logger.warning("Conflicting command payload for operation ID already in progress")
+          {:ok, socket}
+        else
+          {:ok, socket}
+        end
 
-        pending =
-          if Enum.any?(pending, &(&1["operation_id"] == id)),
-            do: pending,
-            else: pending ++ [payload]
-
-        {:ok, assign(socket, pending: pending)}
+      length(pending) >= 16 ->
+        {:ok, send_result(socket, id, "error", %{"reason" => "node overloaded"})}
 
       true ->
-        execute_command(payload, socket)
+        job = %{payload: payload, queued: now(), acked: false}
+        {:ok, dispatch(assign(socket, pending: pending ++ [job]))}
     end
   end
 
-  def handle_info({:domain_progress, id, stage}, %{assigns: %{busy: %{id: id}}} = socket) do
-    push(socket, socket.assigns.topic, "command_progress", %{
-      "operation_id" => id,
-      "progress" => %{"stage" => stage}
-    })
+  @light ~w(status diagnostics start stop)
+  defp heavy?(job), do: job.payload["action"] not in @light
 
-    {:noreply, socket}
+  def available?(job, running) do
+    not Enum.any?(running, &(&1.payload["instance_id"] == job.payload["instance_id"])) and
+      if heavy?(job),
+        do: not Enum.any?(running, &heavy?/1),
+        else: Enum.count(running, &(not heavy?(&1))) < 3
   end
 
-  def handle_info(:next_command, %{assigns: %{busy: busy}} = socket) when not is_nil(busy),
-    do: {:noreply, socket}
+  defp dispatch(%{assigns: %{connected: false}} = socket), do: socket
 
-  def handle_info(:next_command, %{assigns: %{connected: false}} = socket),
-    do: {:noreply, socket}
+  defp dispatch(socket) do
+    %{pending: pending, running: running, node_id: node_id} = socket.assigns
 
-  def handle_info(:next_command, socket) do
-    case socket.assigns.pending do
-      [payload | rest] ->
-        {:ok, updated} = execute_command(payload, assign(socket, pending: rest))
+    case Enum.find(pending, &available?(&1, Map.values(running))) do
+      nil ->
+        socket
 
-        if is_nil(updated.assigns.busy) and updated.assigns.pending != [],
-          do: send(self(), :next_command)
-
-        {:noreply, updated}
-
-      [] ->
-        {:noreply, socket}
-    end
-  end
-
-  def handle_info({ref, result}, %{assigns: %{busy: %{task: %{ref: ref}} = busy}} = socket) do
-    Process.demonitor(ref, [:flush])
-    {status, output} = outcome(result, busy.action)
-    status = persist_outcome(busy.path, status, output)
-    send(self(), :next_command)
-    socket = socket |> send_result(busy.id, status, output) |> assign(busy: nil)
-
-    if busy.action == "instance_create" and status == "ok",
-      do: push_credentials_for_result(socket, output)
-
-    {:noreply, socket}
-  end
-
-  def handle_info(
-        {:DOWN, ref, :process, _pid, _reason},
-        %{assigns: %{busy: %{task: %{ref: ref}} = busy}} = socket
-      ) do
-    output = %{"reason" => "command interrupted; project state requires reconciliation"}
-    _ = Journal.finish(busy.path, "unknown", output)
-    send(self(), :next_command)
-    {:noreply, socket |> send_result(busy.id, "unknown", output) |> assign(busy: nil)}
-  end
-
-  def handle_info(_message, socket), do: {:noreply, socket}
-
-  defp execute_command(payload, socket) do
-    id = payload["operation_id"]
-
-    case Journal.claim(payload, socket.assigns.node_id) do
-      {:new, path, instance} ->
-        push(socket, socket.assigns.topic, "command_ack", %{"operation_id" => id})
-
-        push(socket, socket.assigns.topic, "command_progress", %{
-          "operation_id" => id,
-          "progress" => %{"stage" => "executing"}
-        })
-
+      job ->
         channel = self()
 
         task =
           Task.Supervisor.async_nolink(DelivestNode.TaskSupervisor, fn ->
-            case payload["action"] do
-              "instance_create" ->
-                Managed.create(instance, payload["args"], fn stage ->
-                  send(channel, {:domain_progress, id, stage})
-                end)
-
-              "instance_cleanup" ->
-                Managed.cleanup(instance, fn stage ->
-                  send(channel, {:domain_progress, id, stage})
-                end)
-
-              "backup" ->
-                Backup.run(instance, payload["args"], id, fn stage ->
-                  send(channel, {:domain_progress, id, stage})
-                end)
-
-              "backup_database" ->
-                Backup.run_database(instance, payload["args"], id, fn stage ->
-                  send(channel, {:domain_progress, id, stage})
-                end)
-
-              "instance_delete" ->
-                Deletion.run(instance, id, fn stage ->
-                  send(channel, {:domain_progress, id, stage})
-                end)
-
-              "instance_update" ->
-                Update.run(instance, payload["args"], id, fn stage ->
-                  send(channel, {:domain_progress, id, stage})
-                end)
-
-              "start" ->
-                RestartGuard.start(instance)
-
-              "stop" ->
-                RestartGuard.stop(instance)
-
-              "diagnostics" ->
-                Backup.diagnostics(instance)
-
-              action
-              when action in [
-                     "domain_prepare",
-                     "domain_release",
-                     "domain_activate",
-                     "domain_rollback"
-                   ] ->
-                Domains.run_action(instance, action, payload["args"], fn stage ->
-                  send(channel, {:domain_progress, id, stage})
-                end)
-
-              action ->
-                Compose.run_action(instance, action)
+            fun = fn ->
+              RestartGuard.with_lock(job.payload["instance_id"], fn ->
+                execute(job, node_id, channel)
+              end)
             end
+
+            if heavy?(job), do: :global.trans({__MODULE__, self()}, fun, [node()]), else: fun.()
           end)
 
-        {:ok, assign(socket, busy: %{id: id, action: payload["action"], path: path, task: task})}
+        dispatch(
+          assign(socket,
+            pending: List.delete(pending, job),
+            running: Map.put(running, task.ref, job)
+          )
+        )
+    end
+  end
 
-      {:complete, status, result} ->
-        push(socket, socket.assigns.topic, "command_ack", %{"operation_id" => id})
+  def handle_info({:claimed, id, stage}, socket) do
+    running =
+      Map.new(socket.assigns.running, fn {ref, job} ->
+        if job.payload["operation_id"] == id do
+          if socket.assigns.connected do
+            push(socket, socket.assigns.topic, "command_ack", %{"operation_id" => id})
+            if stage, do: progress(socket, id, stage)
+          end
 
-        if payload["action"] == "instance_create" and status == "ok",
-          do: push_credentials_for_result(socket, result)
+          {ref, %{job | acked: true}}
+        else
+          {ref, job}
+        end
+      end)
 
-        {:ok, send_result(socket, id, status, result)}
+    {:noreply, assign(socket, running: running)}
+  end
 
-      {:unknown, reason} ->
-        push(socket, socket.assigns.topic, "command_ack", %{"operation_id" => id})
-        {:ok, send_result(socket, id, "unknown", reason)}
+  def handle_info({:domain_progress, id, stage}, socket) do
+    if socket.assigns.connected, do: progress(socket, id, stage)
+    {:noreply, socket}
+  end
 
-      {:error, reason} ->
-        {:ok, send_result(socket, id, "error", %{"reason" => reason})}
+  def handle_info({ref, {status, output}}, socket) do
+    Process.demonitor(ref, [:flush])
+    {job, running} = Map.pop(socket.assigns.running, ref)
+
+    if socket.assigns.connected do
+      send_result(socket, job.payload["operation_id"], status, output)
+
+      if job.payload["action"] == "instance_create" and status == "ok",
+        do: push_credentials_for_result(socket, output)
+    end
+
+    {:noreply, dispatch(assign(socket, running: running))}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, socket) do
+    handle_info(
+      {ref, {"unknown", %{"reason" => "command interrupted; reconcile project"}}},
+      socket
+    )
+  end
+
+  defp progress(socket, id, stage) do
+    push(socket, socket.assigns.topic, "command_progress", %{
+      "operation_id" => id,
+      "progress" => %{"stage" => stage}
+    })
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+
+  defp execute(%{payload: payload, queued: queued}, node_id, channel) do
+    started = now()
+    id = payload["operation_id"]
+
+    try do
+      case Journal.claim(payload, node_id) do
+        {:new, path, instance} ->
+          send(channel, {:claimed, id, "executing"})
+          finish(path, payload["action"], CommandHandlers.perform(payload, instance, channel, id))
+
+        {:complete, status, result} ->
+          send(channel, {:claimed, id, nil})
+          {status, result}
+
+        {:unknown, reason} ->
+          send(channel, {:claimed, id, nil})
+          {"unknown", reason}
+
+        {:error, reason} ->
+          {"error", %{"reason" => reason}}
+      end
+    after
+      require Logger
+      Logger.info("Node command wait_ms=#{started - queued} execution_ms=#{now() - started}")
     end
   end
 
@@ -226,6 +207,12 @@ defmodule DelivestNode.Channel.Commands do
 
   defp outcome({:error, result}, _action), do: {"error", result}
   defp outcome(_, _action), do: {"unknown", %{"reason" => "command result unavailable"}}
+
+  @doc false
+  def finish(path, action, result) do
+    {status, output} = outcome(result, action)
+    {persist_outcome(path, status, output), output}
+  end
 
   defp persist_outcome(path, status, output) do
     case Journal.finish(path, status, output) do

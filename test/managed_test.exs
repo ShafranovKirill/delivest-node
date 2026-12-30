@@ -67,6 +67,28 @@ defmodule DelivestNode.ManagedTest do
              )
   end
 
+  test "interrupted managed setup requires inspection before replay", context do
+    command = command(@id, args())
+    assert {:new, _path, instance} = Journal.claim(command, @node, context.registry)
+    assert :ok = File.mkdir_p(instance["project_dir"])
+    assert :ok = Store.write(Path.join(instance["project_dir"], "reservation.json"), args())
+
+    assert :ok =
+             Store.write(Path.join(instance["project_dir"], "stage.json"), %{
+               "stage" => "initializing"
+             })
+
+    assert {:unknown, %{"reason" => _}} = Journal.claim(command, @node, context.registry)
+  end
+
+  test "only pre-setup installation stages can replay automatically" do
+    assert DelivestNode.Managed.Recovery.replay_decision("started") == :resume
+
+    for stage <- ~w(starting initializing initialized routes_prepared cleaned) do
+      assert DelivestNode.Managed.Recovery.replay_decision(stage) == :unknown
+    end
+  end
+
   defp command(id, args) do
     %{
       "protocol_version" => 1,

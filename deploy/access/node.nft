@@ -1,0 +1,14 @@
+# Replace documentation addresses before applying. This table owns no other traffic.
+table inet delivest_access {
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname "lo" accept
+    tcp dport 4369 drop
+    tcp dport 22 ip saddr { 192.0.2.1, 192.0.2.2 } accept
+    tcp dport 22 ip6 saddr { 2001:db8::1, 2001:db8::2 } accept
+    tcp dport 22 drop
+    tcp dport 10050 ip saddr 198.51.100.1 accept
+    tcp dport 10050 ip6 saddr 2001:db8:1::1 accept
+    tcp dport 10050 drop
+  }
+}

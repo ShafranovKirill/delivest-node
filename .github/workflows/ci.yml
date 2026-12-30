@@ -19,10 +19,11 @@ jobs:
       - run: mix compile --warnings-as-errors
       - run: mix test
       - run: python3 -m unittest discover -s test -p 'test_*.py'
-      - run: bash -n deploy/install-node.sh scripts/build-release.sh
+      - run: for file in deploy/install-node.sh scripts/{build-release,test-service,test-service-container}.sh; do bash -n "$file" || exit 1; done
       - run: scripts/build-release.sh
       - run: cd dist && sha256sum -c ./*.sha256
       - run: python3 scripts/verify-release-artifact.py
+      - run: bash scripts/test-service.sh
       - uses: actions/upload-artifact@v4
         with:
           name: delivest-node-release

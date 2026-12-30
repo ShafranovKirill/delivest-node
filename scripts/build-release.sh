@@ -21,6 +21,8 @@ for release_dir in "$stage/delivest_node/releases/"[0-9]*; do
 done
 install -D -m 644 deploy/delivest-node.service "$stage/delivest_node/deploy/delivest-node.service"
 install -m 644 deploy/delivest-node-router.service deploy/delivest-node-renew.service deploy/delivest-node-renew.timer "$stage/delivest_node/deploy/"
+install -m 755 deploy/host_check.py "$stage/delivest_node/deploy/"
+cp -r deploy/access "$stage/delivest_node/deploy/"
 install -m 755 deploy/router.py "$stage/delivest_node/deploy/router.py"
 install -m 755 deploy/install-node.sh "$stage/delivest_node/deploy/install-node.sh"
 install -m 755 bin/register-instance bin/replace-credential "$stage/delivest_node/bin/"

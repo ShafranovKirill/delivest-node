@@ -8,8 +8,12 @@ defmodule DelivestNode.RestartGuard do
   @limit 3
 
   def observe(instance) do
+    observe(instance, System.system_time(:second))
+  end
+
+  def observe(instance, now, snapshot \\ nil) do
     if managed?(instance) do
-      lock(instance, fn -> inspect_and_update(instance) end)
+      lock(instance, fn -> inspect_and_update(instance, now, snapshot) end)
     else
       []
     end
@@ -22,7 +26,7 @@ defmodule DelivestNode.RestartGuard do
           state
           |> Enum.filter(fn {_service, entry} -> entry["tripped"] == true end)
           |> Enum.map(fn {service, entry} ->
-            %{"service" => service, "state" => "tripped", "restarts" => entry["window_restarts"]}
+            %{"service" => service, "state" => "tripped", "restarts" => trip_count(entry)}
           end)
 
         _ ->
@@ -38,20 +42,24 @@ defmodule DelivestNode.RestartGuard do
       lock(instance, fn ->
         with {:ok, containers} <- containers(instance),
              {:ok, state} <- Store.read(path(instance), %{}),
-             :ok <- reset_policies(containers) do
-          case DelivestNode.Compose.run_action(instance, "start") do
+             true <- is_map(state) do
+          result =
+            with :ok <- reset_policies(containers),
+                 do: DelivestNode.Compose.run_action(instance, "start")
+
+          case result do
             {:ok, result} ->
               case Store.write(path(instance), %{}) do
                 :ok ->
                   {:ok, result}
 
                 _ ->
-                  _ = apply_trips(containers, state)
+                  _ = restore_policies(containers)
                   {:error, %{"reason" => "restart guard could not be reset"}}
               end
 
             error ->
-              _ = apply_trips(containers, state)
+              _ = restore_policies(containers)
               error
           end
         else
@@ -92,43 +100,63 @@ defmodule DelivestNode.RestartGuard do
     end
   end
 
-  defp inspect_and_update(instance) do
-    with {:ok, containers} <- containers(instance),
+  defp inspect_and_update(instance, now, snapshot) do
+    with {:ok, containers} <- observed_containers(instance, snapshot),
          {:ok, state} <- Store.read(path(instance), %{}),
          true <- is_map(state),
-         {:ok, next, observations} <- update_state(containers, state),
+         {:ok, next, observations} <-
+           update_state(
+             containers,
+             state,
+             instance["instance_id"],
+             instance["placement_revision"],
+             now
+           ),
+         :ok <- verify_before_trip(instance, containers, next, snapshot),
          :ok <- Store.write(path(instance), next),
-         :ok <- apply_trips(containers, next) do
+         :ok <- apply_trips(instance, containers, next) do
       observations
     else
       _ -> [%{"service" => "node", "state" => "unknown"}]
     end
   end
 
-  defp update_state(containers, state) do
-    now = System.system_time(:second)
+  defp trip_count(entry), do: min(1000, max(@limit, entry["window_restarts"] || 0))
 
+  defp update_state(containers, state, instance_id, revision, now) do
     {next, observations} =
       Enum.reduce(containers, {state, []}, fn container, {entries, items} ->
         service = container["service"]
         previous = Map.get(state, service, %{})
         count = container["restarts"]
-        same_id? = previous["container_id"] == container["id"]
-        delta = if same_id?, do: max(count - (previous["last_count"] || 0), 0), else: 0
-        window_started = previous["window_started"] || now
-        expired? = now - window_started >= @window_seconds
+        last = previous["checked_at"] || previous["window_started"] || now
 
-        restarts =
-          if same_id? and not expired?,
-            do: (previous["window_restarts"] || 0) + delta,
-            else: delta
+        continuous =
+          now >= last and now - last < @window_seconds and
+            Map.get(previous, "instance_id", instance_id) == instance_id and
+            Map.get(previous, "placement_revision", revision) == revision
 
-        tripped? = previous["tripped"] == true or restarts >= @limit
+        same = previous["container_id"] == container["id"]
+        delta = if continuous and same, do: max(count - previous["last_count"], 0), else: 0
+
+        # Docker supplies a cumulative counter, not event timestamps.
+        history =
+          previous["events"] ||
+            List.duplicate(last, min(@limit, previous["window_restarts"] || 0))
+
+        recent = if continuous, do: Enum.filter(history, &(&1 > now - @window_seconds)), else: []
+        events = Enum.take(List.duplicate(now, min(delta, @limit)) ++ recent, @limit)
+        tripped? = previous["tripped"] == true or length(events) >= @limit
+        restarts = if tripped?, do: @limit, else: length(events)
 
         entry = %{
           "container_id" => container["id"],
+          "instance_id" => instance_id,
+          "placement_revision" => revision,
           "last_count" => count,
-          "window_started" => if(expired?, do: now, else: window_started),
+          "checked_at" => now,
+          "events" => events,
+          "window_started" => List.last(events) || now,
           "window_restarts" => restarts,
           "tripped" => tripped?
         }
@@ -147,13 +175,51 @@ defmodule DelivestNode.RestartGuard do
         entry["tripped"] == true and not Enum.any?(containers, &(&1["service"] == service))
       end)
       |> Enum.map(fn {service, entry} ->
-        %{"service" => service, "state" => "tripped", "restarts" => entry["window_restarts"]}
+        %{"service" => service, "state" => "tripped", "restarts" => trip_count(entry)}
       end)
 
     {:ok, next, Enum.reverse(observations) ++ missing}
   end
 
-  defp apply_trips(containers, state) do
+  defp apply_trips(instance, containers, state) do
+    needs_update =
+      Enum.any?(containers, fn c -> state[c["service"]]["tripped"] and c["policy"] != "no" end)
+
+    fresh = if needs_update, do: containers(instance), else: {:ok, containers}
+
+    with {:ok, current} <- fresh,
+         true <- same_identity?(current, containers) do
+      apply_verified_trips(containers, state)
+    else
+      _ -> {:error, :container_changed}
+    end
+  end
+
+  defp verify_before_trip(_instance, _containers, _state, nil), do: :ok
+
+  defp verify_before_trip(instance, observed, state, _snapshot) do
+    if Enum.any?(observed, fn c -> state[c["service"]]["tripped"] and c["policy"] != "no" end) do
+      case containers(instance) do
+        {:ok, current} ->
+          if same_identity?(current, observed), do: :ok, else: {:error, :container_changed}
+
+        _ ->
+          {:error, :container_changed}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp same_identity?(left, right) do
+    canonical = fn rows ->
+      rows |> Enum.map(&Map.take(&1, ~w(id service restarts policy))) |> Enum.sort_by(& &1["id"])
+    end
+
+    canonical.(left) == canonical.(right)
+  end
+
+  defp apply_verified_trips(containers, state) do
     Enum.reduce_while(containers, :ok, fn container, _ ->
       if state[container["service"]]["tripped"] and container["policy"] != "no" do
         case run("docker", ["update", "--restart", "no", container["id"]]) do
@@ -163,6 +229,12 @@ defmodule DelivestNode.RestartGuard do
       else
         {:cont, :ok}
       end
+    end)
+  end
+
+  defp restore_policies(containers) do
+    Enum.each(containers, fn c ->
+      if c["policy"] != "always", do: run("docker", ["update", "--restart", c["policy"], c["id"]])
     end)
   end
 
@@ -194,6 +266,15 @@ defmodule DelivestNode.RestartGuard do
 
   defp complete_project?(containers),
     do: Enum.sort(Enum.map(containers, & &1["service"])) == Enum.sort(@services)
+
+  defp observed_containers(instance, nil), do: containers(instance)
+
+  defp observed_containers(instance, snapshot) do
+    case DelivestNode.DockerSnapshot.project(snapshot, instance) do
+      {:ok, rows} -> {:ok, rows}
+      error -> error
+    end
+  end
 
   defp containers(instance) do
     project = instance["project_name"]
@@ -260,7 +341,8 @@ defmodule DelivestNode.RestartGuard do
     end
   end
 
-  defp run(command, args), do: Config.get(:runner, DelivestNode.Shell).cmd(command, args, [])
+  defp run(command, args),
+    do: Config.get(:runner, DelivestNode.Shell).cmd(command, args, timeout_seconds: 3)
 
   def managed?(instance),
     do: File.regular?(Path.join(instance["project_dir"], "reservation.json"))
@@ -268,9 +350,30 @@ defmodule DelivestNode.RestartGuard do
   defp path(instance), do: Path.join(instance["project_dir"], "restart_guard.json")
 
   defp lock(instance, fun) do
-    case :global.trans({__MODULE__, instance["instance_id"]}, fun) do
-      :aborted -> [%{"service" => "node", "state" => "unknown"}]
-      result -> result
+    with_lock(instance["instance_id"], fn ->
+      with_lock({:project_dir, Path.expand(instance["project_dir"])}, fun)
+    end)
+  end
+
+  def with_lock(id, fun) do
+    key = {__MODULE__, id}
+
+    if Process.get(key) do
+      fun.()
+    else
+      :global.trans(
+        {key, self()},
+        fn ->
+          Process.put(key, true)
+
+          try do
+            fun.()
+          after
+            Process.delete(key)
+          end
+        end,
+        [node()]
+      )
     end
   end
 end

@@ -1,0 +1,8 @@
+[sshd]
+enabled = true
+backend = systemd
+port = 22
+ignoreip = 127.0.0.0/8 ::1 192.0.2.1 192.0.2.2 2001:db8::1 2001:db8::2
+maxretry = 5
+findtime = 10m
+bantime = 15m
