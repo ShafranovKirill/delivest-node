@@ -56,23 +56,35 @@ defmodule DelivestNode.Metrics do
   end
 
   defp disk_usage do
-    (Config.get(:disk_paths, ["/var/lib/docker"]) ++
-       Enum.map(DelivestNode.Registry.list(), & &1["project_dir"]))
-    |> Enum.uniq()
-    |> Enum.flat_map(fn dir ->
-      case Config.get(:runner, DelivestNode.Shell).cmd("df", ["-Pk", dir]) do
-        {output, 0} ->
-          case String.split(output, "\n", trim: true) do
-            [_header, line | _] ->
-              case String.split(line) do
-                [filesystem, total, used, available, percent | _] ->
+    paths =
+      (Config.get(:disk_paths, ["/var/lib/docker"]) ++
+         Enum.map(DelivestNode.Registry.list(), & &1["project_dir"]))
+      |> Enum.uniq()
+
+    case paths do
+      [] ->
+        []
+
+      _ ->
+        {output, _status} = Config.get(:runner, DelivestNode.Shell).cmd("df", ["-Pk" | paths])
+
+        output
+        |> String.split("\n", trim: true)
+        |> Enum.drop(1)
+        |> Enum.flat_map(fn line ->
+          case String.split(line) do
+            [filesystem, total, used, available, percent | _] ->
+              case {number(total), number(used), number(available),
+                    number(String.trim_trailing(percent, "%"))} do
+                {a, b, c, d}
+                when is_integer(a) and is_integer(b) and is_integer(c) and is_integer(d) ->
                   [
                     %{
                       "filesystem" => filesystem,
-                      "total_kb" => number(total),
-                      "used_kb" => number(used),
-                      "free_kb" => number(available),
-                      "used_percent" => number(String.trim_trailing(percent, "%"))
+                      "total_kb" => a,
+                      "used_kb" => b,
+                      "free_kb" => c,
+                      "used_percent" => d
                     }
                   ]
 
@@ -83,12 +95,11 @@ defmodule DelivestNode.Metrics do
             _ ->
               []
           end
-
-        _ ->
-          []
-      end
-    end)
+        end)
+    end
     |> Enum.uniq_by(& &1["filesystem"])
+  rescue
+    _ -> []
   end
 
   defp number(value) do

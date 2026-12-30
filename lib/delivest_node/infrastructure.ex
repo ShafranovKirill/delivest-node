@@ -8,10 +8,10 @@ defmodule DelivestNode.Infrastructure do
     certbot = certbot_status()
 
     checks = %{
-      "docker_compose" => command?("docker", ["compose", "version"]),
-      "nginx" => command?("nginx", ["-v"]),
+      "docker_compose" => version_command?("docker", ["compose", "version"]),
+      "nginx" => version_command?("nginx", ["-v"]),
       "certbot" => elem(certbot, 0),
-      "dns" => command?("dig", ["-v"]),
+      "dns" => version_command?("dig", ["-v"]),
       "router" => router_available?(),
       "renewal" => renewal["ok"]
     }
@@ -40,7 +40,7 @@ defmodule DelivestNode.Infrastructure do
         {false, "Certbot is not installed"}
 
       _ ->
-        {output, status} = DelivestNode.Shell.cmd("certbot", ["--version"], timeout_seconds: 2)
+        {output, status} = DelivestNode.Infrastructure.Cache.version("certbot", ["--version"])
 
         cond do
           status == 0 ->
@@ -59,6 +59,13 @@ defmodule DelivestNode.Infrastructure do
 
   defp command?(command, args) do
     {_output, status} = DelivestNode.Shell.cmd(command, args, timeout_seconds: 2)
+    status == 0
+  rescue
+    _ -> false
+  end
+
+  defp version_command?(command, args) do
+    {_output, status} = DelivestNode.Infrastructure.Cache.version(command, args)
     status == 0
   rescue
     _ -> false
