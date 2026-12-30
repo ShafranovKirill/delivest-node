@@ -5,9 +5,8 @@ defmodule DelivestNode.Compose do
   @volumes ~w(postgres_prod_data s3_data public_site_state instance_backups)
 
   def status(instance, opts \\ []) do
-    with {:ok, _config} <- configuration(instance, opts),
-         {:ok, output} <- run(instance, ["ps", "--all", "--format", "json"], opts),
-         {:ok, containers} <- decode_ps(output) do
+    with {:ok, _config} <- status_configuration(instance, opts),
+         {:ok, containers} <- status_containers(instance, opts) do
       states = Enum.map(containers, & &1["State"])
       present = Enum.map(containers, & &1["Service"])
 
@@ -31,6 +30,71 @@ defmodule DelivestNode.Compose do
          "status" => state,
          "services" => Enum.map(containers, &Map.take(&1, ["Service", "State"]))
        }}
+    end
+  end
+
+  defp status_containers(instance, opts) do
+    case Keyword.get(opts, :snapshot) do
+      nil ->
+        with {:ok, output} <-
+               run(
+                 instance,
+                 ["ps", "--all", "--format", "json"],
+                 Keyword.drop(opts, [:snapshot, :cache_config])
+               ),
+             do: decode_ps(output)
+
+      snapshot ->
+        with {:ok, rows} <- DelivestNode.DockerSnapshot.project(snapshot, instance) do
+          {:ok, Enum.map(rows, &%{"Service" => &1["service"], "State" => &1["state"]})}
+        end
+    end
+  end
+
+  defp status_configuration(instance, opts) do
+    if Keyword.get(opts, :cache_config, false),
+      do: cached_configuration(instance, opts),
+      else: configuration(instance, Keyword.drop(opts, [:snapshot, :cache_config]))
+  end
+
+  def invalidate_config(instance),
+    do: :persistent_term.erase({__MODULE__, :config_cache, instance["project_name"]})
+
+  # Only heartbeat uses the cache. Actions always validate the current files.
+  defp cached_configuration(instance, opts) do
+    files = instance["compose_files"] ++ Enum.reject([instance["env_file"]], &is_nil/1)
+
+    fingerprint =
+      :crypto.hash(
+        :sha256,
+        :erlang.term_to_binary({
+          Config.get(:runner, DelivestNode.Shell),
+          instance["project_dir"],
+          instance["gateway_port"],
+          instance["placement_revision"],
+          instance["compose_files"],
+          instance["env_file"],
+          Enum.map(files, fn file -> {file, File.read(file)} end),
+          System.get_env()
+        })
+      )
+
+    key = {__MODULE__, :config_cache, instance["project_name"]}
+    now = System.monotonic_time(:millisecond)
+
+    case :persistent_term.get(key, nil) do
+      {^fingerprint, expiry} when expiry > now ->
+        {:ok, :validated}
+
+      _ ->
+        case configuration(instance, Keyword.drop(opts, [:snapshot, :cache_config])) do
+          {:ok, _} ->
+            :persistent_term.put(key, {fingerprint, now + 60_000})
+            {:ok, :validated}
+
+          error ->
+            error
+        end
     end
   end
 

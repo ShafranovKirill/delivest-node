@@ -131,6 +131,51 @@ defmodule DelivestNode.RestartGuardTest do
              Store.read(Path.join(context.dir, "restart_guard.json"), nil)
   end
 
+  defp shared_snapshot(id, count) do
+    %{
+      ids: [id],
+      containers: [
+        %{
+          "Id" => id,
+          "RestartCount" => count,
+          "Config" => %{
+            "Labels" => %{
+              "com.docker.compose.project" => "delivest-test",
+              "com.docker.compose.service" => "server"
+            }
+          },
+          "HostConfig" => %{
+            "RestartPolicy" => %{"Name" => "always"},
+            "NetworkMode" => "delivest-test_default",
+            "PortBindings" => %{}
+          },
+          "State" => %{"Status" => "running"}
+        }
+      ]
+    }
+  end
+
+  test "shared trip rechecks exact identity before persisting or changing policy", context do
+    assert [] = RestartGuard.observe(context.instance, 1000, shared_snapshot("first", 0))
+    Process.put(:restart_count, 3)
+    Process.put(:container_id, "second")
+
+    assert [%{"service" => "node", "state" => "unknown"}] =
+             RestartGuard.observe(context.instance, 1001, shared_snapshot("first", 3))
+
+    refute_received {:restart_policy, "no", _}
+
+    assert {:ok, %{"server" => %{"tripped" => false}}} =
+             Store.read(Path.join(context.dir, "restart_guard.json"), nil)
+
+    Process.put(:container_id, "first")
+
+    assert [%{"service" => "server", "state" => "tripped"}] =
+             RestartGuard.observe(context.instance, 1001, shared_snapshot("first", 3))
+
+    assert_received {:restart_policy, "no", "first"}
+  end
+
   test "explicit start clears the persisted trip", context do
     RestartGuard.observe(context.instance)
     Process.put(:restart_count, 3)

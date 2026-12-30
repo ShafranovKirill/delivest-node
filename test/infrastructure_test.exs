@@ -12,6 +12,7 @@ defmodule DelivestNode.InfrastructureTest do
       if is_nil(previous),
         do: Application.delete_env(:delivest_node, :router_renewal_status),
         else: Application.put_env(:delivest_node, :router_renewal_status, previous)
+
       File.rm(path)
     end)
 

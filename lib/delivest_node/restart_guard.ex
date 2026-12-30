@@ -11,9 +11,9 @@ defmodule DelivestNode.RestartGuard do
     observe(instance, System.system_time(:second))
   end
 
-  def observe(instance, now) do
+  def observe(instance, now, snapshot \\ nil) do
     if managed?(instance) do
-      lock(instance, fn -> inspect_and_update(instance, now) end)
+      lock(instance, fn -> inspect_and_update(instance, now, snapshot) end)
     else
       []
     end
@@ -100,8 +100,8 @@ defmodule DelivestNode.RestartGuard do
     end
   end
 
-  defp inspect_and_update(instance, now) do
-    with {:ok, containers} <- containers(instance),
+  defp inspect_and_update(instance, now, snapshot) do
+    with {:ok, containers} <- observed_containers(instance, snapshot),
          {:ok, state} <- Store.read(path(instance), %{}),
          true <- is_map(state),
          {:ok, next, observations} <-
@@ -112,8 +112,9 @@ defmodule DelivestNode.RestartGuard do
              instance["placement_revision"],
              now
            ),
+         :ok <- verify_before_trip(instance, containers, next, snapshot),
          :ok <- Store.write(path(instance), next),
-         :ok <- apply_trips(containers, next) do
+         :ok <- apply_trips(instance, containers, next) do
       observations
     else
       _ -> [%{"service" => "node", "state" => "unknown"}]
@@ -180,7 +181,45 @@ defmodule DelivestNode.RestartGuard do
     {:ok, next, Enum.reverse(observations) ++ missing}
   end
 
-  defp apply_trips(containers, state) do
+  defp apply_trips(instance, containers, state) do
+    needs_update =
+      Enum.any?(containers, fn c -> state[c["service"]]["tripped"] and c["policy"] != "no" end)
+
+    fresh = if needs_update, do: containers(instance), else: {:ok, containers}
+
+    with {:ok, current} <- fresh,
+         true <- same_identity?(current, containers) do
+      apply_verified_trips(containers, state)
+    else
+      _ -> {:error, :container_changed}
+    end
+  end
+
+  defp verify_before_trip(_instance, _containers, _state, nil), do: :ok
+
+  defp verify_before_trip(instance, observed, state, _snapshot) do
+    if Enum.any?(observed, fn c -> state[c["service"]]["tripped"] and c["policy"] != "no" end) do
+      case containers(instance) do
+        {:ok, current} ->
+          if same_identity?(current, observed), do: :ok, else: {:error, :container_changed}
+
+        _ ->
+          {:error, :container_changed}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp same_identity?(left, right) do
+    canonical = fn rows ->
+      rows |> Enum.map(&Map.take(&1, ~w(id service restarts policy))) |> Enum.sort_by(& &1["id"])
+    end
+
+    canonical.(left) == canonical.(right)
+  end
+
+  defp apply_verified_trips(containers, state) do
     Enum.reduce_while(containers, :ok, fn container, _ ->
       if state[container["service"]]["tripped"] and container["policy"] != "no" do
         case run("docker", ["update", "--restart", "no", container["id"]]) do
@@ -227,6 +266,15 @@ defmodule DelivestNode.RestartGuard do
 
   defp complete_project?(containers),
     do: Enum.sort(Enum.map(containers, & &1["service"])) == Enum.sort(@services)
+
+  defp observed_containers(instance, nil), do: containers(instance)
+
+  defp observed_containers(instance, snapshot) do
+    case DelivestNode.DockerSnapshot.project(snapshot, instance) do
+      {:ok, rows} -> {:ok, rows}
+      error -> error
+    end
+  end
 
   defp containers(instance) do
     project = instance["project_name"]

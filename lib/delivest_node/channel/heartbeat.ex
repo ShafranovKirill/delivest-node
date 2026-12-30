@@ -52,6 +52,18 @@ defmodule DelivestNode.Channel.Heartbeat do
 
   def collect(instances, previous_cpu, last, timeout \\ 6000) do
     deadline = now() + 18000
+    shared = Config.get(:shared_docker, true)
+
+    force =
+      shared and Code.ensure_loaded?(DelivestNode.DockerEvents) and
+        DelivestNode.DockerEvents.reconcile?()
+
+    if force, do: Enum.each(instances, &Compose.invalidate_config/1)
+    since = System.monotonic_time()
+
+    snapshot =
+      if shared, do: DelivestNode.DockerSnapshot.collect(instances), else: {:error, :disabled}
+
     jobs = [:metrics, :infrastructure | instances]
 
     results =
@@ -63,7 +75,7 @@ defmodule DelivestNode.Channel.Heartbeat do
             case job do
               :metrics -> Metrics.collect(previous_cpu)
               :infrastructure -> Infrastructure.collect()
-              instance -> sample(instance)
+              instance -> sample(instance, snapshot, since, force)
             end
           end
         end,
@@ -113,7 +125,7 @@ defmodule DelivestNode.Channel.Heartbeat do
       "sampled_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
       "metrics" =>
         Map.put(
-          metrics,
+          Map.put(metrics, "external_calls", DelivestNode.Shell.Stats.snapshot_and_reset()),
           "observations",
           Enum.map(rows, &Map.take(&1, ~w(instance_id placement_revision observation)))
         ),
@@ -126,11 +138,32 @@ defmodule DelivestNode.Channel.Heartbeat do
 
   defp unknown, do: [%{"service" => "node", "state" => "unknown"}]
 
-  defp sample(instance) do
+  defp sample(instance, snapshot, since, force) do
     RestartGuard.with_lock(instance["instance_id"], fn ->
       case Registry.get(instance["instance_id"]) do
         {:ok, ^instance} ->
-          {status, guard, reason} = observe(instance)
+          project_snapshot =
+            case snapshot do
+              {:ok, value} ->
+                if DelivestNode.DockerEvents.changed?(instance["project_name"], since),
+                  do: fresh_project_snapshot(instance),
+                  else:
+                    if(
+                      MapSet.member?(
+                        Map.get(value, :failed_projects, MapSet.new()),
+                        instance["project_name"]
+                      ),
+                      do: fresh_project_snapshot(instance),
+                      else: value
+                    )
+
+              _ ->
+                if Config.get(:shared_docker, true),
+                  do: fresh_project_snapshot(instance),
+                  else: nil
+            end
+
+          {status, guard, reason} = observe(instance, project_snapshot, force)
 
           {status, guard, reason, installed_version(instance), transfer_ready(instance, status),
            now()}
@@ -141,10 +174,22 @@ defmodule DelivestNode.Channel.Heartbeat do
     end)
   end
 
-  defp observe(instance) do
-    guard = RestartGuard.observe(instance)
+  defp fresh_project_snapshot(instance) do
+    case DelivestNode.DockerSnapshot.collect([instance]) do
+      {:ok, snapshot} -> snapshot
+      _ -> %{containers: [], failed_projects: MapSet.new([instance["project_name"]])}
+    end
+  end
 
-    case Compose.status(instance, timeout_seconds: 2) do
+  defp observe(instance, snapshot, _force) do
+    guard = RestartGuard.observe(instance, System.system_time(:second), snapshot)
+
+    opts =
+      if snapshot,
+        do: [timeout_seconds: 2, snapshot: snapshot, cache_config: true],
+        else: [timeout_seconds: 2]
+
+    case Compose.status(instance, opts) do
       {:ok, result} -> {result["status"], guard, if(guard == unknown(), do: "guard_unavailable")}
       _ -> {"unknown", guard, "compose_unavailable"}
     end
